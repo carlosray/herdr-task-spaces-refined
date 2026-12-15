@@ -1,23 +1,28 @@
 import { div } from 'gpui-kit';
 import { h_flex, v_flex } from 'gpui-base';
 
-export const SESSION_COMPACT_HEIGHT = 32;
+export const SESSION_COMPACT_HEIGHT = 44;
 
-export function sessionCaption(title, subtitle, theme, foreground = theme.foreground, inline = false, contextWidth = 120) {
+export function sessionCaption(title, subtitle, theme, foreground = theme.foreground, inline = false, contextWidth = 120, titleAction = null) {
+  const text = div().min_w(0).truncate().text_size(13).text_color(foreground).tooltip(title).child(title);
+  const label = titleAction
+    ? h_flex().min_w(0).flex_shrink(1).gap(3).items_center()
+      .child(text.flex_shrink(1).tooltip(title)).child(titleAction)
+    : text.when(inline, el => el.flex_1().tooltip(title));
   if (inline) return h_flex().flex_1().min_w(0).gap(8).items_center()
-    .child(div().min_w(0).flex_1().truncate().text_size(13).text_color(foreground).tooltip(title).child(title))
-    .when(Boolean(subtitle), el => el.child(div().min_w(0).max_w(contextWidth).truncate()
+    .child(label)
+    .when(Boolean(subtitle), el => el.child(div().ml_auto().min_w(0).max_w(contextWidth).truncate()
       .text_size(11).text_color(theme.muted).tooltip(subtitle).child(subtitle)));
   return v_flex().flex_1().min_w(0).gap(2)
-    .child(div().min_w(0).truncate().text_size(13).text_color(foreground).child(title))
+    .child(label)
     .when(Boolean(subtitle), el => el.child(div().min_w(0).truncate()
       .text_size(11).text_color(theme.muted).tooltip(subtitle).child(subtitle)));
 }
 
 export function sessionContext(folder, task, checkout) {
-  const path = folder?.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
-  const basename = path?.replace(/\/+$/, '').split('/').at(-1);
-  return [path, task === basename ? null : task, checkout === basename ? null : checkout].filter(Boolean).join(' › ');
+  const leaf = value => value?.replace(/\/+$/, "").split("/").pop() || (value === "/" ? "/" : "");
+  const repo = leaf(folder), work = leaf(checkout);
+  return [task, repo, work].filter((part,index,parts)=>part && part!==parts[index-1]).join("  ›  ");
 }
 
 // Personal directory accents use fixed hues mixed into the current theme surface.

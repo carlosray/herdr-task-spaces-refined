@@ -38,12 +38,14 @@ func TestReadOnlyNativePreflight(t *testing.T) {
 			if len(doc.Value.Spaces) == 0 {
 				t.Skip("no Spaces on target core")
 			}
-			found, err := (Client{}).SpaceExists(machine, doc.Value.Spaces[0].ID)
-			if err != nil || !found {
+			// Supply no replacement ID so this check stays read-only even if
+			// the verified Space closes between the two reads.
+			id, err := (Client{}).EnsureSpace(machine, doc.Value.Spaces[0].ID, "", "", "")
+			if err != nil || id != doc.Value.Spaces[0].ID {
 				t.Fatalf("live Space not verified: %v", err)
 			}
-			found, err = (Client{}).SpaceExists(machine, "sp-automation-nonexistent-preflight-fixture")
-			if err != nil || found {
+			id, err = (Client{}).EnsureSpace(machine, "sp-automation-nonexistent-preflight-fixture", "", "", "")
+			if err == nil || id != "" {
 				t.Fatalf("nonexistent Space accepted: %v", err)
 			}
 		})

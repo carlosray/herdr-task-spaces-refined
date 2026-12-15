@@ -35,9 +35,10 @@ class PRChecksTests(TestCase):
 
     def test_screens_follow_changed_surfaces(self):
         self.assertEqual(scenarios_for(['README.md', 'tests/test_close.py']), [])
-        self.assertEqual(scenarios_for(['mods/linked-changes-refined/main.js']), ['changes'])
+        self.assertEqual(scenarios_for(['mods/linked-changes-refined/main.js']), [])
         self.assertEqual(scenarios_for(['host/herdr_task.py']),
-                         ['workspace', 'new-task', 'worktree-settings', 'worktree-resume', 'worktree-return'])
+                         ['workspace', 'workspace-multirepo', 'agents', 'destination-picker', 'new-task',
+                          'worktree-settings', 'worktree-resume', 'worktree-return'])
         self.assertIn('launcher', scenarios_for(['layouts/task-spaces-refined.json']))
 
     def test_fork_artifact_resolves_only_to_the_current_pr(self):
@@ -56,14 +57,14 @@ class PRChecksTests(TestCase):
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, 'w') as files:
             files.writestr('revision.json', '{"base":"original","head":"new"}')
-            files.writestr('before/files.png', png_header)
-            files.writestr('after/files.png', png_header)
-            files.writestr('after/changes.png', png_header)
+            files.writestr('before/picker.png', png_header)
+            files.writestr('after/picker.png', png_header)
+            files.writestr('after/agents.png', png_header)
             files.writestr('after/launcher.png', png_header)
             files.writestr('before/launcher.png', b'not a PNG')
             files.writestr('../error.png', png_header)
         self.assertEqual(image_pairs(buffer.getvalue(), {'base': 'original', 'head': 'new'}),
-                         [('files', png_header, png_header)])
+                         [('picker', png_header, png_header)])
         with self.assertRaisesRegex(ValueError, 'different revision'):
             image_pairs(buffer.getvalue(), {'base': 'original', 'head': 'stale'})
 
@@ -72,8 +73,8 @@ class PRChecksTests(TestCase):
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, 'w') as files:
             files.writestr('revision.json', '{"base":"original","head":"new"}')
-            files.writestr('before/files.png', png + b'before')
-            files.writestr('after/files.png', png + b'after')
+            files.writestr('before/picker.png', png + b'before')
+            files.writestr('after/picker.png', png + b'after')
         source = {'id': 11, 'owner': {'login': 'fork'}}
         run = {'id': 16, 'run_attempt': 3, 'event': 'pull_request', 'head_sha': 'new',
                'head_branch': 'fix/window', 'head_repository': source}

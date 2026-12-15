@@ -65,6 +65,29 @@ class UpdateTests(TestCase):
             self.assertEqual(kwargs["env"]["HERDR_APP_HOME"], str(root))
             self.assertEqual(json.loads((data / updater.STATUS).read_text())["state"], "done")
 
+    def test_local_redesign_keeps_compatible_updates_and_stops_legacy_panels(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            rel = Path("layouts/task-spaces-refined.json")
+            current = root / rel
+            release = root / "incoming"
+            current.parent.mkdir()
+            (release / rel).parent.mkdir(parents=True)
+            data = (source.parents[2] / rel).read_text()
+            current.write_text(data)
+            (release / rel).write_text(data)
+            updater.check_layout_upgrade(root, release)
+            for name in ("glass", "islands"):
+                style = Path(f"layouts/task-spaces-{name}.json")
+                (root / style).write_text(data)
+                with self.assertRaisesRegex(updater.UpdateError, name.title()):
+                    updater.check_layout_upgrade(root, release)
+                (release / style).write_text(data)
+                updater.check_layout_upgrade(root, release)
+            (release / rel).write_text(json.dumps({"id": "panel-body", "children": [{"id": "changes"}]}))
+            with self.assertRaisesRegex(updater.UpdateError, "unchanged"):
+                updater.check_layout_upgrade(root, release)
+
     def test_no_install_options_means_no_network_or_execution(self):
         with TemporaryDirectory() as folder, patch.object(updater, "fetch") as fetch:
             root = Path(folder)

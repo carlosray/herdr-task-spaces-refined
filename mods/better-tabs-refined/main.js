@@ -1,4 +1,4 @@
-// Better Tabs: a tab bar with draggable tabs that wrap onto more lines, and a
+// Workspace tab strip and a
 // toolbar for panels with a ⋮ menu. A popup menu is another copy of this mod.
 // The class is built from separate files:
 //   views/panel-memory.js  which panel each space had open
@@ -10,11 +10,12 @@
 import { View } from "gpui-kit";
 import { ScrollHandle } from "gpui-base";
 import { shared, setShared, nextCommand, props, notify } from "herdr";
-import { loadSettings } from "./settings.js";
+
 import { buttons, execute } from "./actions/engine.js";
 import { panelMemoryMethods } from "./views/panel-memory.js";
 import { arrangementMethods } from "./views/arrangement.js";
 import { dragMethods, DRAG_KEY, DRAG_TIMEOUT_MS } from "./views/drags.js";
+import { syncTabOrder } from "./views/tab-sync.js";
 import { tabBarMethods } from "./views/tab-bar.js";
 import { menuMethods } from "./views/menu.js";
 
@@ -23,22 +24,7 @@ const DEFAULT_SETTINGS = { tabs: { max_width: 170, drag_delay: "400ms" }, menu: 
 
 const DEFAULTS = {
   rememberPanels: { container: "panel", stack: "panel-body" },
-  buttons: [
-    {
-      id: "files",
-      label: "Files",
-      icon: "file",
-      when: { node: "files" },
-      action: { type: "panel", container: "panel", stack: "panel-body", target: "files" },
-    },
-    {
-      id: "changes",
-      label: "Changes",
-      icon: "changes",
-      when: { node: "changes" },
-      action: { type: "panel", container: "panel", stack: "panel-body", target: "changes" },
-    },
-  ],
+  buttons: [],
 };
 
 class Tabs extends View {
@@ -50,12 +36,6 @@ class Tabs extends View {
 
   init(_props, cx) {
     this.settings = DEFAULT_SETTINGS;
-    cx.spawn(async (cx) => {
-      const { settings, problems } = await loadSettings("better-tabs-refined", DEFAULT_SETTINGS);
-      this.settings = settings;
-      for (const problem of problems) console.warn(`better-tabs mod.json settings: ${problem}`);
-      cx.notify();
-    });
     this.tabDrag = null;
     this.panels = {};
     try {
@@ -66,7 +46,10 @@ class Tabs extends View {
     }
     const mode = this.config().mode;
     if (mode === "workspace-tabs") {
+      // Each panel geometry keeps its own GPUI scroll area. Switching between
+      // them reveals the current tab once without fighting later manual scrolls.
       this.tabScroll = ScrollHandle.new();
+      this.panelTabScroll = ScrollHandle.new();
       this.tabWidths = new Map();
     }
     if (mode === "protected-tab-menu" || mode === "workspace-tab-menu") {
@@ -83,7 +66,10 @@ class Tabs extends View {
       if (mode === "workspace-tabs") this.syncEmptyWorkspace();
       cx.timer.every(300, () => {
         this.syncPanel();
-        if (mode === "workspace-tabs") this.syncEmptyWorkspace();
+        if (mode === "workspace-tabs") {
+          this.syncEmptyWorkspace();
+          if (!this.tabDrag) syncTabOrder(this);
+        }
         const drag = shared(DRAG_KEY);
         if (drag?.scope === this.toolbarScope() && Date.now() - drag.at > DRAG_TIMEOUT_MS)
           setShared(DRAG_KEY, null);
@@ -111,7 +97,7 @@ class Tabs extends View {
     try {
       execute(action);
     } catch (error) {
-      notify({ title: "Better Tabs", body: String(error.message ?? error), level: "error" });
+      notify({ title: "Workspace", body: String(error.message ?? error), level: "error" });
     }
   }
 }

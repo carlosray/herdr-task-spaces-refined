@@ -67,32 +67,87 @@ func rpc(result any, method string, params any) error {
 	return json.Unmarshal(response.Result, result)
 }
 
-// SpaceExists reads the target core's current shared app document. A missing
-// document or Space is false; an unreadable/disconnected core is an error.
-func (Client) SpaceExists(machine, id string) (bool, error) {
-	params := map[string]any{"name": "herdr-app"}
+// EnsureSpace prefers the saved ID, then an exact name on the same core.
+// A versioned write lets concurrent runs share a single replacement Space.
+func (Client) EnsureSpace(machine, id, name, folder, replacement string) (string, error) {
+	doc := map[string]any{"name": "herdr-app"}
 	if machine != "" {
-		params["on"] = machine
+		doc["on"] = machine
 	}
-	var response struct {
-		Value *struct {
-			Spaces []struct {
-				ID string `json:"id"`
-			} `json:"spaces"`
-		} `json:"value"`
-	}
-	if err := rpc(&response, "doc.get", params); err != nil {
-		return false, err
-	}
-	if response.Value == nil {
-		return false, nil
-	}
-	for _, s := range response.Value.Spaces {
-		if s.ID == id {
-			return true, nil
+
+	var attemptedVersion uint64
+	var writeErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		var layout struct {
+			Version *uint64                    `json:"version"`
+			Value   map[string]json.RawMessage `json:"value"`
+		}
+		if err := rpc(&layout, "doc.get", doc); err != nil {
+			return "", err
+		}
+		var spaces []json.RawMessage
+		if layout.Version == nil || json.Unmarshal(layout.Value["spaces"], &spaces) != nil || spaces == nil {
+			return "", fmt.Errorf("target host has no initialized Space document")
+		}
+
+		var named, inFolder []string
+		for _, raw := range spaces {
+			var space struct {
+				ID     string `json:"id"`
+				Name   string `json:"name"`
+				Folder string `json:"folder"`
+			}
+			if err := json.Unmarshal(raw, &space); err != nil || space.ID == "" {
+				return "", fmt.Errorf("target host returned an invalid Space")
+			}
+			if space.ID == id || space.ID == replacement {
+				return space.ID, nil
+			}
+			if name != "" && space.Name == name {
+				named = append(named, space.ID)
+				if space.Folder != "" && filepath.Clean(space.Folder) == filepath.Clean(folder) {
+					inFolder = append(inFolder, space.ID)
+				}
+			}
+		}
+
+		if len(named) == 1 {
+			return named[0], nil
+		}
+		if len(inFolder) == 1 {
+			return inFolder[0], nil
+		}
+		if len(named) > 1 {
+			return "", fmt.Errorf("multiple Spaces are named %q; choose an exact destination", name)
+		}
+		if writeErr != nil && *layout.Version == attemptedVersion {
+			return "", writeErr
+		}
+		if !filepath.IsAbs(folder) || name == "" || replacement == "" {
+			return "", fmt.Errorf("cannot create a Space without a name and a working directory")
+		}
+		// After a rejected or lost reply, read again before writing. A concurrent
+		// update may have created the named Space already.
+		entry, err := json.Marshal(map[string]any{"id": replacement, "name": name, "folder": folder, "tabs": []any{}})
+		if err != nil {
+			return "", err
+		}
+		layout.Value["spaces"], err = json.Marshal(append(spaces, entry))
+		if err != nil {
+			return "", err
+		}
+		params := map[string]any{"name": doc["name"], "version": *layout.Version, "value": layout.Value}
+		if machine != "" {
+			params["on"] = machine
+		}
+		var reply json.RawMessage
+		attemptedVersion = *layout.Version
+		writeErr = rpc(&reply, "doc.set", params)
+		if writeErr == nil {
+			return replacement, nil
 		}
 	}
-	return false, nil
+	return "", fmt.Errorf("could not confirm creation of Space %q: %w", name, writeErr)
 }
 
 // AgentLauncherOn resolves the user's installed adapter on the target host.

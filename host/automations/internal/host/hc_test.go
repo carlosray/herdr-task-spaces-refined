@@ -21,6 +21,7 @@ type fakeHC struct {
 	waits        []hc.Wait
 	term         hc.Terminal
 	missingSpace bool
+	spaceName    string
 	spaceErr     error
 	runErr       error
 	delay        time.Duration // per Wait
@@ -245,7 +246,13 @@ func TestHCCloseCountsATerminalAlreadyGoneAsClosed(t *testing.T) {
 	}
 }
 
-func (f *fakeHC) SpaceExists(machine, id string) (bool, error) { return !f.missingSpace, f.spaceErr }
+func (f *fakeHC) EnsureSpace(machine, id, name, folder, replacement string) (string, error) {
+	f.spaceName = name
+	if f.missingSpace {
+		return replacement, f.spaceErr
+	}
+	return id, f.spaceErr
+}
 func (f *fakeHC) AgentLauncherOn(machine string) (string, error) {
 	if machine != "" {
 		return "/verified/" + machine + "/herdr-agent", nil

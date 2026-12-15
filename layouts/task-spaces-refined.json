@@ -4,7 +4,100 @@
     "name": "estro",
     "version": "0.1.16"
   },
+  "toast": "better-sidebar-refined",
   "type": "row",
+  "options": {
+    "pane_gaps": {
+      "kind": "choice",
+      "label": "Pane gaps",
+      "description": "Space between split panes.",
+      "default": "8",
+      "choices": [
+        {
+          "value": "off",
+          "label": "Off"
+        },
+        {
+          "value": "4",
+          "label": "4"
+        },
+        {
+          "value": "8",
+          "label": "8"
+        },
+        {
+          "value": "12",
+          "label": "12"
+        }
+      ],
+      "set": {
+        "off": {
+          "main": {
+            "content": {
+              "pane": {
+                "gap": 0
+              }
+            }
+          },
+          "workspace-split": {
+            "content": {
+              "pane": {
+                "gap": 0
+              }
+            }
+          }
+        },
+        "4": {
+          "main": {
+            "content": {
+              "pane": {
+                "gap": 4
+              }
+            }
+          },
+          "workspace-split": {
+            "content": {
+              "pane": {
+                "gap": 4
+              }
+            }
+          }
+        },
+        "12": {
+          "main": {
+            "content": {
+              "pane": {
+                "gap": 12
+              }
+            }
+          },
+          "workspace-split": {
+            "content": {
+              "pane": {
+                "gap": 12
+              }
+            }
+          }
+        }
+      }
+    },
+    "sidebar_button": {
+      "kind": "choice",
+      "label": "Sidebar button",
+      "description": "What clicking the sidebar button does.",
+      "default": "rail",
+      "choices": [
+        {
+          "value": "rail",
+          "label": "Fold to rail"
+        },
+        {
+          "value": "hide",
+          "label": "Hide"
+        }
+      ]
+    }
+  },
   "children": [
     {
       "id": "sidebar",
@@ -39,7 +132,7 @@
         }
       ],
       "size": {
-        "px": 268
+        "px": 429.0
       },
       "min": 44,
       "max": 560,
@@ -65,30 +158,6 @@
                     "stack": "panel-body"
                   },
                   "buttons": [
-                    {
-                      "id": "files",
-                      "label": "Files",
-                      "icon": "file",
-                      "group": "panels",
-                      "action": {
-                        "type": "panel",
-                        "container": "panel",
-                        "stack": "panel-body",
-                        "target": "files"
-                      }
-                    },
-                    {
-                      "id": "changes",
-                      "label": "Changes",
-                      "icon": "changes",
-                      "group": "panels",
-                      "action": {
-                        "type": "panel",
-                        "container": "panel",
-                        "stack": "panel-body",
-                        "target": "changes"
-                      }
-                    },
                     {
                       "id": "merge-requests",
                       "label": "MRs",
@@ -123,114 +192,20 @@
                 "weight": 1
               },
               "window_drag": true
-            }
-          ],
-          "size": {
-            "px": 44
-          },
-          "resizable": false
-        },
-        {
-          "id": "work-body",
-          "type": "row",
-          "children": [
-            {
-              "id": "workspace-content",
-              "type": "stack",
-              "children": [
-                {
-                  "id": "main",
-                  "type": "block",
-                  "content": {
-                    "tab": "active",
-                    "pane": {
-                      "header": {
-                        "content": {
-                          "mod": "linked-pane-refined"
-                        },
-                        "reveal": "always",
-                        "height": 32,
-                        "position": "top"
-                      },
-                      "background": "background",
-                      "border": {
-                        "width": 1,
-                        "color": "border"
-                      },
-                      "focus": {
-                        "width": 1,
-                        "color": "border"
-                      },
-                      "radius": 10,
-                      "gap": 8,
-                      "lone": true
-                    }
-                  }
-                },
-                {
-                  "id": "workspace-empty",
-                  "type": "block",
-                  "content": {
-                    "mod": "better-tabs-refined",
-                    "props": {
-                      "mode": "empty-workspace"
-                    }
-                  }
-                },
-                {
-                  "id": "workspace-split",
-                  "type": "block",
-                  "content": {
-                    "tab": "active",
-                    "pane": {
-                      "header": {
-                        "content": {
-                          "mod": "linked-pane-refined"
-                        },
-                        "reveal": "always",
-                        "height": 32,
-                        "position": "top"
-                      },
-                      "background": "background",
-                      "border": {
-                        "width": 1,
-                        "color": "border"
-                      },
-                      "focus": {
-                        "width": 1,
-                        "color": "accent"
-                      },
-                      "radius": 10,
-                      "gap": 8,
-                      "lone": true
-                    }
-                  }
-                }
-              ],
-              "active": "main"
-            }
-          ],
-          "padding": 8,
-          "gap": 8
-        },
-        {
-          "id": "workspace-footer",
-          "type": "row",
-          "size": {
-            "px": 28
-          },
-          "resizable": false,
-          "background": "chrome",
-          "children": [
+            },
             {
               "id": "status",
               "type": "block",
               "content": {
-                "mod": "workspace-status"
+                "mod": "better-sidebar-refined",
+                "props": {
+                  "view": "workspace-status"
+                }
               },
               "size": {
-                "weight": 1
-              }
+                "px": 1
+              },
+              "resizable": false
             },
             {
               "id": "session-hub-service",
@@ -289,7 +264,104 @@
               },
               "resizable": false
             }
-          ]
+          ],
+          "size": {
+            "px": 44
+          },
+          "resizable": false
+        },
+        {
+          "id": "work-body",
+          "type": "row",
+          "children": [
+            {
+              "id": "workspace-content",
+              "type": "stack",
+              "children": [
+                {
+                  "id": "main",
+                  "type": "block",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "header": {
+                        "content": {
+                          "mod": "linked-pane-refined"
+                        },
+                        "reveal": "always",
+                        "height": 32,
+                        "position": "top"
+                      },
+                      "background": "background",
+                      "border": {
+                        "width": 1,
+                        "color": "border"
+                      },
+                      "focus": {
+                        "width": 1,
+                        "color": "border"
+                      },
+                      "radius": 10,
+                      "gap": 8,
+                      "lone": true
+                    }
+                  }
+                },
+                {
+                  "id": "archive-details",
+                  "type": "block",
+                  "content": {
+                    "mod": "session-hub-refined",
+                    "props": {
+                      "view": "archive-details"
+                    }
+                  }
+                },
+                {
+                  "id": "workspace-empty",
+                  "type": "block",
+                  "content": {
+                    "mod": "better-tabs-refined",
+                    "props": {
+                      "mode": "empty-workspace"
+                    }
+                  }
+                },
+                {
+                  "id": "workspace-split",
+                  "type": "block",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "header": {
+                        "content": {
+                          "mod": "linked-pane-refined"
+                        },
+                        "reveal": "always",
+                        "height": 32,
+                        "position": "top"
+                      },
+                      "background": "background",
+                      "border": {
+                        "width": 1,
+                        "color": "border"
+                      },
+                      "focus": {
+                        "width": 1,
+                        "color": "accent"
+                      },
+                      "radius": 10,
+                      "gap": 8,
+                      "lone": true
+                    }
+                  }
+                }
+              ],
+              "active": "main"
+            }
+          ],
+          "padding": 8,
+          "gap": 8
         }
       ],
       "resizable": false
@@ -306,30 +378,6 @@
             "props": {
               "rememberPanels": false,
               "buttons": [
-                {
-                  "id": "files",
-                  "label": "Files",
-                  "icon": "file",
-                  "group": "panels",
-                  "action": {
-                    "type": "panel",
-                    "container": "panel",
-                    "stack": "panel-body",
-                    "target": "files"
-                  }
-                },
-                {
-                  "id": "changes",
-                  "label": "Changes",
-                  "icon": "changes",
-                  "group": "panels",
-                  "action": {
-                    "type": "panel",
-                    "container": "panel",
-                    "stack": "panel-body",
-                    "target": "changes"
-                  }
-                },
                 {
                   "id": "merge-requests",
                   "label": "MRs",
@@ -375,20 +423,6 @@
               "type": "stack",
               "children": [
                 {
-                  "id": "files",
-                  "type": "block",
-                  "content": {
-                    "mod": "linked-files-refined"
-                  }
-                },
-                {
-                  "id": "changes",
-                  "type": "block",
-                  "content": {
-                    "mod": "linked-changes-refined"
-                  }
-                },
-                {
                   "id": "merge-requests",
                   "type": "block",
                   "content": {
@@ -406,7 +440,7 @@
                   }
                 }
               ],
-              "active": "changes",
+              "active": "automations",
               "padding": [
                 8,
                 0
@@ -444,10 +478,11 @@
         }
       ],
       "size": {
-        "px": 368
+        "px": 473.0
       },
       "min": 280,
-      "max": 900
+      "max": 900,
+      "hidden": true
     }
   ],
   "background": "canvas",
@@ -463,5 +498,11 @@
   "traffic_lights": [
     12,
     16
-  ]
+  ],
+  "theme": {
+    "light": "paper",
+    "dark": "atom-one-dark"
+  },
+  "preview": "layouts/task-spaces-refined.png",
+  "title": "Task Spaces Refined"
 }

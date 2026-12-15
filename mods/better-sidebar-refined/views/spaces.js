@@ -1,11 +1,14 @@
+import { workspaceStyle, sidebarSurface } from "../ui-kit.js";
+import { rememberPanel } from "../zen.js";
 // The spaces list: nested worktrees, branch captions and request status.
 // Repository facts follow each space's first terminal.
 import { div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import {
   spaces,
   focused,
   agents,
+  terminals,
   machines,
   panes,
   run,
@@ -17,17 +20,24 @@ import {
   watchFolder,
   window,
   layout,
+  settings,
 } from "herdr";
 import { PRStatusObserver, prPlaceKey, prAppearance } from "../git/pr-status.js";
 import { REQUESTS, REQUEST_FILTER, requestURL } from "../git/requests-index.js";
 import { spaceFolder, checkoutKey, readCheckout } from "../git/checkouts.js";
 import { loadSettings, duration } from "../settings.js";
 import { findNode } from "./find-node.js";
-import { TEXT, ROW_END, Icon, IconButton, SpaceAvatar, Badge, Rail, SidebarScroll, directoryTint, attentionRows } from "./ui.js";
+import { TEXT, ROW_END, Icon, IconButton, SpaceAvatar, Badge, Rail, SidebarScroll, attentionRows, onActivateKey,
+  SIDEBAR_TITLE_INSET, sidebarIcon, sidebarIndent, hasSpaceMarker, spaceTitleInset, spaceChild, rowControlHover } from "./ui.js";
+import { hostLabel } from "../host-icons.js";
 
 import { HEIGHT, SPACE, RADIUS } from "../ui-kit.js";
-import { taskRows, agentCounts, spaceContext, repositoryGroups } from "./tree-model.js";
+import { taskRows, agentCounts, checkoutContexts, checkoutRowLabels, spaceContext, spaceHostGroups, flatCheckoutGroups,
+  mixedSpaceRows, saveMixedOrder, spaceOrderKey } from "./tree-model.js";
+import { SpaceDrag } from "./space-drag.js";
 const TREE_STATE = "better-sidebar.tree";
+const MIXED_GROUP = Symbol("mixed-spaces");
+const MIXED_ORDER = "better-sidebar.mixed-order";
 const USUAL_BRANCHES = new Set(["main", "master"]);
 const rowHeight = () => 48;
 
@@ -54,6 +64,7 @@ export class Spaces {
     this.prObserver = new PRStatusObserver();
     this.requestsPanel = Boolean(findNode(layout(), "merge-requests"));
     this.settings = DEFAULT_SETTINGS;
+    this.taskSeparation = 'classic';
     this.applySettings(cx);
     // Repository caches are keyed by [machine, folder], so equal paths on
     // different machines cannot share Git or PR state. null means not a repo.
@@ -70,20 +81,15 @@ export class Spaces {
     // worktree appears under its repo instead of jumping there.
     this.shown = new Set(spaces().map((s) => s.id));
     this.born = {};
-    this.pressed = null;
-    this.over = null;
+    this.spaceDrag = new SpaceDrag();
+    this.scroll = ScrollHandle.new();
     this.machines = [];
     this.folded = new Set();
-    this.directoryOrder = [];
     try {
       this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     } catch {
       /* Ignore invalid saved UI state. */
     }
-    try {
-      const saved = JSON.parse(localStorage.getItem('directory.order') ?? '[]');
-      if(Array.isArray(saved))this.directoryOrder=saved.filter(id=>typeof id==='string');
-    } catch { /* Ignore invalid saved directory order. */ }
     this.refreshMachines(cx);
     cx.timer.every(15000, (cx) => this.refreshMachines(cx));
     // Git metadata is read only when a checkout's answer could have changed.
@@ -103,24 +109,37 @@ export class Spaces {
   checkNew(cx) {
     const now = Date.now();
     const sp = spaces();
-    this.updateColors(sp);
+
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const ps = panes();
     this.publishParents(sp, ps);
-    const places = sp.map((s) => {
-      const tabs = new Set((s.tabs ?? []).map((tab) => tab.id));
-      const folder = spaceFolder(s, ps);
-      return {
-        folder,
-        machine: s.machine,
-        branch:
-          ps.find((p) => tabs.has(p.tab) && p.cwd === folder)?.branch ??
-          this.git[prPlaceKey(s.machine, folder)]?.branch,
-      };
+    const hosts=shared('task-spaces.hosts')??{};
+    const places = sp.map(s=>{
+      const {folder,branch}=this.displayCheckout(s,ps,hosts);
+      return {folder,machine:s.machine,branch:branch??this.git[prPlaceKey(s.machine,folder)]?.branch};
     });
-    this.requestsPanel = Boolean(findNode(layout(), "merge-requests"));
-    if (!this.requestsPanel && this.settings.pull_request_status) this.prObserver.refresh(places, cx);
+    const groups=sp.flatMap(space=>flatCheckoutGroups(space,hosts,ps,[]));
     const due = this.due(now, sp, ps);
+    for(const place of places) {
+      const key=prPlaceKey(place.machine,place.folder);
+      if(place.folder&&!(key in this.git))due.add(key);
+    }
+    const flatBusy={};
+    for(const group of groups) {
+      const key=prPlaceKey(group.machine,group.folder), cached=this.git[key];
+      const reported=group.panes.find(p=>p.branch&&p.branch!=='(detached)')?.branch;
+      const branch=reported||cached?.branch;
+      if(!group.known||group.repo)places.push({machine:group.machine,folder:group.folder,branch});
+      const busy=group.panes.some(p=>p.status==='working'||!(p.program?.shell||p.program?.agent));
+      flatBusy[key]=busy;
+      const changed=branch&&cached?.branch!==branch&&!this.unsure.has(key);
+      const finished=this.flatBusy?.[key]&&!busy;
+      if(!(key in this.git)||finished||(changed&&now-(this.checked[key]??0)>1000)||
+        (window().active&&now-(this.checked[key]??0)>duration(this.settings.git.retry_after,GIT_FALLBACK_MS)))due.add(key);
+    }
+    this.flatBusy=flatBusy;
+    this.requestsPanel = Boolean(findNode(layout(), "merge-requests"));
+    if (this.settings.pull_request_status) this.prObserver.refresh(this.requestsPanel?places.slice(sp.length):places, cx);
     if (due.size) this.refreshGit(due, cx);
     if (sp.some((s) => !this.shown.has(s.id))) cx.notify();
   }
@@ -314,24 +333,102 @@ export class Spaces {
   menu(w) {
     const row = this.ordered().find(r => r.w.id === w.id);
     const children=new Set((row?.members??[]).filter(id=>id!==w.id));
-    openOverlay({mod:"better-sidebar-refined",kind:"popup",width:230,height:146,
-      props:{view:"space-menu",space:w.id,taskSpace:w.contextSpace,repo:row?.repo ?? row?.g?.repo,virtual:Boolean(row?.virtual),
+    openOverlay({mod:"better-sidebar-refined",kind:"popup",width:230,height:178,
+      props:{view:"space-menu",folder:w.folder,machine:w.machine,space:w.id,taskSpace:w.contextSpace,repo:row?.repo ?? row?.g?.repo,virtual:Boolean(row?.virtual),
         hasChildren:spaces().some(s=>children.has(s.id)&&s.tabs?.length)}});
   }
 
   spaceFolded(id) { return !this.revealExpanded?.has(id) && Boolean((shared(TREE_STATE) ?? {}).folded?.[id]); }
-  toggleSpace(id) {
+  toggleSpace(id, cx) {
     const folded = this.spaceFolded(id);
     this.revealExpanded?.delete(id);
     const state=shared(TREE_STATE)??{};
+    if (folded && cx?.timer && shared('better-sidebar.fold-motion') !== "off") {
+      const opening = {id};
+      this.opening = opening;
+      cx.timer.after(24, next => {
+        if (this.opening !== opening) return;
+        this.opening = null;
+        next.notify();
+      });
+    } else if (this.opening?.id === id) this.opening = null;
     setShared(TREE_STATE,{...state,folded:{...state.folded,[id]:!folded}});
   }
+
+  fadeChild(row, id, parent) {
+    if (!this.refinedChrome || shared('better-sidebar.fold-motion') === "off") return row;
+    return row.id('space-child-' + id)
+      .opacity(this.opening?.id === parent ? .68 : 1)
+      .transition('opacity',{duration:110,easing:'ease-out'});
+  }
   statusCounts(ids, t) {
-    const counts=agentCounts(this.agentStatus??attentionRows(agents(),focused()?.terminal),ids);
+    return this.renderStatusCounts(agentCounts(this.agentStatus??attentionRows(agents(),focused()?.terminal,terminals()),ids),t);
+  }
+  statusCountsForAgents(list, t) {
+    const seen=new Set(),counts={working:0,blocked:0,done:0};
+    for(const agent of list)if(!seen.has(agent.address)){
+      seen.add(agent.address);if(agent.status in counts)counts[agent.status]++;
+    }
+    return this.renderStatusCounts(counts,t);
+  }
+  renderStatusCounts(counts, t) {
     return h_flex().flex_none().gap(5).items_center().children(
       Object.entries(counts).filter(([,n])=>n).map(([state,n])=>h_flex().gap(3).items_center().text_size(11)
         .text_color(t[state]).tooltip({working:"Running",blocked:"Needs input",done:"Unread result"}[state])
         .child(String(n)).child(state==="working"?Icon("spinner",12).spin(900):div().text_size(11).child(state==="blocked"?"◌":"●"))));
+  }
+
+  // This row is presentation only: actions use the real task Space and pane.
+  checkoutGroupRow(group, paint, t, repositories = [], folders = [], parent = group.space) {
+    const folded=this.spaceFolded(group.id);
+    const folder=group.folder, name=folder.replace(/\/+$/,'').split('/').pop()||folder;
+    const git=this.git?.[prPlaceKey(group.machine,folder)];
+    const branch=git?.rebasing?git.branch:group.panes.find(p=>p.branch&&p.branch!=='(detached)')?.branch||git?.branch;
+    const label=git?.detached?`Detached at ${git.detached}`:branch;
+    const {title,caption:location}=checkoutRowLabels(group,label,repositories,folders);
+    const caption=[location?.replace(/(?:\/[^/ ·]+){3,}\//g,"…/"),git?.rebasing?'Rebasing':''].filter(Boolean).join(' · ');
+    const status=this.prObserver?.entries.get(prPlaceKey(group.machine,folder));
+    const request=group.known&&!group.repo?null:this.requestsPanel?this.requestBadge({id:group.id,name,checkout:true},shared(REQUESTS)?.badges?.[group.id],t):
+      status?.branch===branch?this.prBadge({id:group.id,machine:group.machine,folder},t,false,status):null;
+    const selected=group.panes.find(p=>p.focused||p.pane===focused()?.pane)||group.panes[0];
+    const activate=()=>{if(selected?.pane)run('pane.focus',{pane:selected.pane});else if(selected?.tab)run('tab.select',{id:selected.tab});};
+    const lit=group.panes.some(p=>p.focused||p.pane===focused()?.pane)&&
+      (folded||!group.agents.some(agent=>agent.focused));
+    const symbol = this.symbolFold();
+    const glyph = this.refinedChrome ? sidebarIcon(Icon(group.main===false?'branch':'folder',13).text_color(t.dim)) :
+      Icon(group.main===false?'branch':'folder',13).text_color(t.dim);
+    const row=v_flex().id('checkout-'+group.id).px(ROW_END.padding)
+      .h(this.refinedChrome?(caption?HEIGHT.rowTwo:HEIGHT.row):rowHeight()).flex_none().justify_center().rounded(8)
+      .when(lit,e=>e.bg(paint?.selected||t.selected))
+      .when(!lit,e=>e.hover(s=>s.bg(paint?.hover || (this.refinedChrome ? t.foreground+'14' : t.hover)))).cursor_pointer()
+      .on_mouse_down("right",(_e,cx)=>{
+        cx.stop_propagation();
+        openOverlay({mod:"better-sidebar-refined",kind:"popup",width:240,height:116,
+          props:{view:"directory-menu",name,folder,machine:group.machine,repo:group.repo,
+            newTaskFolder:group.repo?.replace(/\/\.git\/?$/,"") || folder,hideTint:true}});
+      })
+      .tab_index(0).focus(s=>s.bg(t.selected)).on_click(activate).on_key_down(onActivateKey(activate))
+      .child(h_flex().gap(5).items_center()
+        .child(this.disclosure(group.id, name, group.machine, folded, t, symbol ? glyph : null, false, 'fold-checkout-'))
+        .when(!symbol, el=>el.child(glyph))
+        .child(div().flex_1().min_w(0).truncate().tooltip(`${folder}${branch?'\n'+branch:''}`).text_color(t.foreground)
+          .when(this.strongHeader(), el=>el.font_medium()).child(title))
+        .when(folded,e=>e.child(this.statusCountsForAgents(group.agents,t)))
+        .when(Boolean(request),e=>e.child(request))
+        .child(this.newSessionControl(parent,{t,id:'new-checkout-session-'+group.id,icon:'plus',iconSize:11,muted:true,
+          label:'New session in '+name,onClick:()=>openOverlay({mod:'task-spaces-refined',kind:'popup',width:540,height:0.85,
+            props:{action:'create',entry:'worktree',space:group.space,machine:group.machine,folder}})})))
+      .when(Boolean(caption),el=>el.child(div().pl(this.refinedChrome ? symbol ? 32 : SIDEBAR_TITLE_INSET : 22).min_w(0).truncate().text_size(TEXT.caption).text_color(t.dim)
+        .tooltip(folder).child(caption)));
+    return row;
+  }
+
+  displayCheckout(space, paneList, hosts) {
+    const {primary}=checkoutContexts(space,hosts,paneList);
+    if(primary?.known)return {folder:primary.folder,branch:primary.panes.find(p=>p.branch)?.branch};
+    const folder=spaceFolder(space,paneList);
+    const tabs=new Set((space.tabs??[]).map(tab=>tab.id));
+    return {folder,branch:paneList.find(p=>tabs.has(p.tab)&&p.cwd===folder&&p.branch)?.branch};
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
@@ -344,197 +441,173 @@ export class Spaces {
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp
       .map((w, i) => {
-        const folder=spaceFolder(w,ps),tabs=new Set((w.tabs??[]).map(t=>t.id));
-        const cached=this.git[checkoutKey(w,ps)]??null;
-        const branch=ps.find(p=>tabs.has(p.tab)&&p.cwd===folder)?.branch;
-        return {w:{...w,folder},i,g:branch?{...cached,branch}:cached};
+        const {folder,branch}=this.displayCheckout(w,ps,hosts);
+        const cached=this.git[prPlaceKey(w.machine,folder)]??null;
+        return {w,i,g:branch&&!cached?.rebasing?{...cached,branch}:cached};
       })
       .filter((r) => this.shown.has(r.w.id));
     const folded=new Set(Object.keys(folds).filter(k=>folds[k]));
-    return taskRows(list,hosts,this.collapsed()?new Set():folded);
+    return taskRows(list,hosts,this.collapsed()?new Set():folded)
+      .filter(row=>!row.tree||row.w.tabs?.length!==0);
   }
 
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed, snapshot, aboveCount = 0) {
+    const style = workspaceStyle();
+    this.taskHeader = style.classic ? shared('better-sidebar.task-header') : 'title';
+    this.childInset = shared('better-sidebar.child-inset') ?? 'indent';
+    this.foldControl = shared('better-sidebar.fold-control') ?? 'symbol';
+    this.plusMode = shared('better-sidebar.row-actions') ?? 'hover';
+    this.headerStyle = shared('better-sidebar.space-header') ?? "plain";
+    this.mixed = this.refinedChrome && shared('better-sidebar.host-grouping') !== "grouped";
     const paneList=snapshot?.paneList??panes();
     const hosts=snapshot?.hosts??shared('task-spaces.hosts')??{};
     const spaceList = snapshot?.spaceList ?? spaces();
     const reveal = this.revealRequest;
-    if (reveal && !collapsed && !this.revealPath) {
-      const expanded = repositoryGroups(this.ordered(spaceList, paneList, hosts, {}), hosts);
-      const directory = expanded.find(group => group.rows.some(row => row.w.id === reveal.space));
-      const project = directory?.rows.find(row => !row.tree && row.members?.includes(reveal.space));
-      if (directory && project) {
-        this.revealPath = {directory: directory.id, project: project.w.id};
-        this.revealExpanded = new Set([directory.id, project.w.id, reveal.space]);
-      }
-    }
     const folds={...(shared(TREE_STATE)?.folded??{})};
     for (const id of this.revealExpanded ?? []) delete folds[id];
+    let rows=this.ordered(spaceList,paneList,hosts,folds);
+    if(reveal&&!collapsed){
+      // Root membership is available even when folded; the published owner
+      // can change as a remote registry or Main alias arrives after its tab.
+      const project=rows.find(row=>!row.tree&&row.members?.includes(reveal.space));
+      if(project&&project.w.id!==this.revealPath?.project){
+        this.revealPath={machine:project.w.machine??null,project:project.w.id};
+        this.revealExpanded=new Set([project.w.id,reveal.space]);
+        this.revealScrolled=null;
+        delete folds[project.w.id];delete folds[reveal.space];
+        rows=this.ordered(spaceList,paneList,hosts,folds);
+      }
+    }
     const avatars=shared('space.colors')??{};
-    const rows=this.ordered(spaceList,paneList,hosts,folds);
-    const colors=shared('better-sidebar.directory-colors')??{};
     const requests=this.requestsPanel ? shared(REQUESTS) : null;
     const activeSpace=(snapshot?snapshot.focus:focused())?.space;
-    const draw = (r,paint,target) => {
+    const draw = (r,target) => {
       const mrCount=requests?.badges?.[r.w.id] ?? requests?.open?.[r.w.id];
       if (collapsed) {
         if (this.refinedChrome ? r.tree : r.presentationRoot) return [];
         return [this.compact(r, t, mrCount)];
       }
       const folded=Boolean(folds[r.w.id]);
-      return [this.row({...r,paint,mrCount},t,paneList,hosts,folded,avatars),
-        ...(r.virtual||folded?[]:this.under?.(r,paint,target)??[])];
+      return [this.row({...r,mrCount},t,paneList,hosts,folded,avatars),
+        ...(r.virtual||folded?[]:this.under?.(r,null,target)??[])];
     };
+    const separation = this.taskSeparation;
+    const islands = separation === 'islands';
+    const taskGap = style.glass ? 14 : style.islands ? 10 : !this.refinedChrome ? 8 : separation === 'spaced' ? 18 : 10;
+    const drag = this.spaceDrag;
+    drag?.groups.clear();
+    if (drag) drag.orderPublished = false;
     let revealAnchor;
-    const projects = (list,paint, locate = false) => {
+    const projects = (list, locate = false, machine = null) => {
       if(collapsed)return list.flatMap(r=>draw(r));
       const blocks=[];
       for(const r of list) {
         if(!r.tree||!blocks.length)blocks.push({root:r,rows:[]});
         blocks.at(-1).rows.push(r);
       }
-      return blocks.flatMap(({root,rows})=>{
+      const slots = blocks.map(({root})=>({id:root.w.id,native:root.orderSpace??root.w.id,orderKey:spaceOrderKey(root),
+        reorderable:this.mixed || root.reorderable,gap:taskGap,parts:[]}));
+      drag?.observe(machine, slots);
+      return blocks.flatMap(({root,rows},blockIndex)=>{
+        const divider = separation === 'dividers' && blockIndex < blocks.length - 1;
         const active=(root.members??[root.w.id]).includes(activeSpace)||rows.some(r=>r.w.active);
-        const card = (content, id, first = true, last = true) => v_flex().id(id)
-          .min_w(0).px(ROW_END.cardInset).pt(first ? 4 : 0).pb(last ? 4 : 0).mb(last ? 8 : 0)
-          .rounded(this.refinedChrome ? RADIUS.surface : 9).relative()
+        const hovered = this.hoveredIsland?.space === root.w.id;
+        const card = (content, id, first = true, last = true) => {
+          slots[blockIndex].parts.push(id);
+          return v_flex().id(id)
+          .min_w(0).px(ROW_END.cardInset).pt(first ? 4 : 0).pb(last ? 4 : 0).mb(last ? taskGap : 0)
+          .rounded(style.glass ? 14 : style.islands ? 13 : 9).relative().top(drag?.shift(root.w.id) ?? 0)
+          .when(!drag?.orderPublished, el=>el.transition('top', 150))
+          .when(Boolean(drag), el=>el.on_size_change(size=>drag.measure(id,size)))
+          .when(drag?.lift(root.w.id), el=>el.opacity(0))
           .when(!first, el => el.rounded_t(0))
           .when(!last, el => el.rounded_b(0))
-          .when(Boolean(paint.base) || !this.refinedChrome, el => el.bg(paint.base || t.foreground+'04'))
-          .when(active,e=>e.child(div().id('active-'+id).absolute().left(0).top(first ? 8 : 0).bottom(last ? 8 : 0).w(2).rounded(1).bg(t.accent)
-            .opacity(this.refinedChrome ? .85 : .4)))
+          .when(style.glass && active, el=>el.bg(t.foreground.slice(0,7)+"0C"))
+          .when(style.islands, el=>el.bg(active ? t.background : t.chrome)
+            .when(first, row=>row.child(div().absolute().top(0).left(13).w(42).h(3).rounded(1)
+              .bg(active?t.accent:t.foreground.slice(0,7)+"12"))))
+          .when(style.classic && islands, el => el.bg(t.foreground + (hovered && !this.sessionDrag?.tracking ? '12' : '0d')))
+          .when(!this.refinedChrome, el => el.bg(t.foreground+'04'))
+          .when(style.classic && last && divider, el => el.child(div().absolute().left(12).right(8).bottom(-5).h(1).bg(t.border)))
+          .when(style.classic && (active || separation === 'guides'), el => el.child(div()
+            .id((active ? 'active-' : 'guide-') + id).absolute().left(0)
+            .top(first ? 8 : 0).bottom(last ? 8 : 0).w(active ? 2 : 1).rounded(1)
+            .bg(active ? t.accent : t.dim)
+            .when(!first, rail=>rail.rounded_t(0)).when(!last, rail=>rail.rounded_b(0))
+            .opacity(active && this.refinedChrome ? .85 : .4)))
           .when(this.sessionDrag?.current?.target===root.w.id,e=>e.border(1).border_color(t.accent))
           .when(this.sessionDrag?.tracking&&!root.presentationRoot,e=>e
             .on_mouse_move((event,cx)=>this.sessionDrag.over(root.w.id,event,cx))
             .on_mouse_up("left",(event,cx)=>this.sessionDrag.drop(root.w.id,event,cx)))
-          .when(this.sessionDrag?.tracking,e=>e.on_hover((on,cx)=>{
-            const target=this.sessionDrag.current?.target;
-            if(!on&&target&&(root.members??[root.w.id]).includes(target))this.sessionDrag.leave(target,cx);
+          .when(islands || this.foldControl === "hover" || this.childInset === "line" || this.plusMode === "hover" || this.sessionDrag?.tracking, el => el.on_hover((inside,cx)=>{
+            if (this.sessionDrag?.tracking) {
+              const target = this.sessionDrag.current?.target;
+              if (!inside && target && (root.members??[root.w.id]).includes(target)) this.sessionDrag.leave(target,cx);
+              return;
+            }
+            if (inside && this.hoveredIsland?.id !== id) this.hoveredIsland = {space:root.w.id, id};
+            else if (!inside && this.hoveredIsland?.id === id) this.hoveredIsland = null;
+            else return;
+            cx.notify();
           }))
           .children(content);
+        };
         const id = 'project-'+root.w.id;
-        if (!locate || root.w.id !== this.revealPath?.project) return [card(rows.flatMap(r=>draw(r,paint)),id)];
+        if (!locate || root.w.id !== this.revealPath?.project) return [card(rows.flatMap(r=>draw(r)),id)];
         // A native scroll handle can reveal a direct child. Divide just this
         // card at the target row so the precise session can be scrolled into view.
         const content = [];
         let index = -1;
         for (const row of rows) {
-          const target = row.w.id === reveal.space ? { ...reveal, index:0 } : null;
-          const nodes = draw(row,paint,target);
-          if (target) index = content.length + target.index;
+          const target = row.w.id === reveal.space ? { ...reveal, index:reveal.tab?-1:0 } : null;
+          const nodes = draw(row,target);
+          if (target && target.index>=0) index = content.length + target.index;
           content.push(...nodes);
         }
         if (index < 0) return [card(content,id)];
         const before = content.slice(0,index), after = content.slice(index+1);
-        revealAnchor = card([content[index]],id+'-current',!before.length,!after.length);
+        revealAnchor = card([content[index]],id+'-current-'+reveal.requestId,!before.length,!after.length)
+          .opacity(this.revealScrolled===reveal.requestId?1:.82).transition('opacity',150);
         return [
           ...(before.length ? [card(before,id,true,false)] : []), revealAnchor,
           ...(after.length ? [card(after,id+'-rest',false,true)] : []),
         ];
       });
     };
-    // Hosts are attributes of directory groups, never another collapsible level.
-    if(rows.length) {
-      const rank=new Map(this.directoryOrder.map((id,index)=>[id,index]));
-      const groups=repositoryGroups(rows,hosts).sort((a,b)=>(rank.get(a.id)??rank.size)-(rank.get(b.id)??rank.size));
-      if(collapsed)return groups.flatMap(repo=>projects(repo.rows));
-      const ids=groups.map(repo=>repo.id);
-      const output = groups.flatMap(repo=>{
-        const folded=Boolean(folds[repo.id]),paint=this.paint(repo.machine,repo.folder,t,colors);
-        const locate = !folded && repo.id === this.revealPath?.directory &&
-          !this.directoryDrag && !this.draggingSpace && !this.sessionDrag?.tracking;
-        if (locate) return [this.directorySection(repo,t,ids,false,[]), ...projects(repo.rows,paint,true)];
-        return [this.directorySection(repo,t,ids,folded,folded?[]:projects(repo.rows,paint))];
-      });
-      if (revealAnchor && this.revealScrolled !== reveal.at) {
-        this.revealScroll?.scroll_to_item(aboveCount + output.indexOf(revealAnchor));
-        this.revealScrolled = reveal.at;
+    const groups=spaceHostGroups(rows,this.machines.map(m=>m.name));
+    let mixedOrder = shared(MIXED_ORDER) ?? [];
+    const promotions = shared("better-sidebar.promote-spaces") ?? [];
+    if (promotions.length) {
+      const keys = new Map(rows.filter(row => !row.tree)
+        .flatMap(row => (row.members ?? [row.w.id]).map(id => [id, spaceOrderKey(row)])));
+      const promoted = new Set(promotions.map(id => keys.get(id)).filter(Boolean));
+      if (promoted.size) {
+        mixedOrder = [...promoted, ...mixedOrder.filter(id => !promoted.has(id))];
+        setShared(MIXED_ORDER, mixedOrder);
       }
-      return output;
+      const waiting = promotions.filter(id => !keys.has(id) && spaceList.some(sp => sp.id === id));
+      if (waiting.length !== promotions.length) setShared("better-sidebar.promote-spaces", waiting);
     }
-    const loading=[null,...this.machines.map(m=>m.name)].some(m=>this.machineLoading(m));
-    return [loading?this.loadingRow(null,t,collapsed):
-      div().px(8).py(10).text_color(t.dim).child(collapsed?'–':'No Spaces yet. Create a task to get started.')];
-  }
-
-  paint(machine,folder,t,colors) {
-    return {
-      base:directoryTint(machine,folder,t,t.chrome,colors),
-      hover:this.refinedChrome ? t.hover : directoryTint(machine,folder,t,t.hover,colors)||t.hover,
-      selected:this.refinedChrome ? t.selected : directoryTint(machine,folder,t,t.selected,colors)||t.selected,
-    };
-  }
-
-  directorySection(repo,t,ids,folded,children) {
-    const drag=this.directoryDrag,active=Boolean(drag?.active),target=drag?.target;
-    return v_flex().id('directory-group-'+repo.id).relative().flex_none().min_w(0)
-      .when(active&&drag.id===repo.id,e=>e.opacity(.55))
-      .when(Boolean(drag),e=>e
-        .on_mouse_move((event,cx)=>this.hoverDirectory(repo.id,event,cx))
-        .on_mouse_up('left',(event,cx)=>this.dropDirectory(repo.id,event,ids,cx)))
-      .child(this.directoryHeader(repo,t,folded))
-      .children(children)
-      .when(active&&target?.id===repo.id,e=>e.child(div().id('directory-drop-'+repo.id)
-        .absolute().left(0).right(0).h(2).rounded(1).bg(t.accent)
-        .when(target.before,x=>x.top(0)).when(!target.before,x=>x.bottom(0))));
-  }
-
-  beginDirectoryDrag(id,event,cx) {
-    if(!event.position)return;
-    this.clearSpaceDrag(cx);
-    this.suppressDirectoryClick=false;
-    this.directoryDrag={id,start:event.position,active:false,target:null};
-  }
-
-  clearDirectoryDrag(cx) {
-    if(this.directoryDrag?.active){this.suppressDirectoryClick=true;cx.notify();}
-    this.directoryDrag=null;
-  }
-
-  directoryDropTarget(id,event) {
-    const drag=this.directoryDrag;
-    if(!drag?.active||id===drag.id||!event.position||!event.bounds)return null;
-    return {id,before:event.position.y < event.bounds.y+event.bounds.height/2};
-  }
-
-  hoverDirectory(id,event,cx) {
-    const drag=this.directoryDrag;
-    if(!drag?.active)return;
-    const target=this.directoryDropTarget(id,event);
-    if(target?.id===drag.target?.id&&target?.before===drag.target?.before)return;
-    drag.target=target;
-    cx.notify();
-  }
-
-  dropDirectory(id,event,ids,cx) {
-    const source=this.directoryDrag?.id,target=this.directoryDropTarget(id,event);
-    const active=this.directoryDrag?.active;
-    this.clearDirectoryDrag(cx);
-    if(active)cx.stop_propagation();
-    if(!target||!ids.includes(source))return;
-    const next=ids.filter(id=>id!==source);
-    next.splice(next.indexOf(id)+(target.before?0:1),0,source);
-    if(next.every((id,index)=>id===ids[index]))return;
-    this.directoryOrder=[...next,...this.directoryOrder.filter(id=>!ids.includes(id))];
-    localStorage.setItem('directory.order',JSON.stringify(this.directoryOrder));
-  }
-
-  directoryHeader(repo,t,folded=this.spaceFolded(repo.id)) {
-    const machine=repo.machine??null;
-    const connected=!machine||this.machines.some(m=>m.name===machine&&m.state==='connected');
-    return h_flex().id(repo.id).h(this.refinedChrome ? HEIGHT.control : 27).pl(ROW_END.padding).pr(ROW_END.padding+ROW_END.cardInset)
-      .mb(4).gap(7).items_center().rounded(6).hover(e=>e.bg(t.hover))
-      .text_color(this.refinedChrome ? t.muted : t.dim).text_size(TEXT.label)
-      .cursor_grab().on_mouse_down('left',(e,cx)=>this.beginDirectoryDrag(repo.id,e,cx))
-      .on_click(()=>{if(!this.suppressDirectoryClick)this.toggleSpace(repo.id);this.suppressDirectoryClick=false;})
-      .on_mouse_down('right',(_e,cx)=>{cx.stop_propagation();openOverlay({mod:'better-sidebar-refined',kind:'popup',width:245,height:405,props:{view:'directory-menu',machine,folder:repo.folder,name:repo.name}});})
-      .child(Icon(folded?'chevron-right':'chevron-down',11).id('disclosure-'+repo.id))
-      .child(Icon('folder',13)).child(div().flex_1().min_w(0).truncate().font_medium().tooltip(repo.folder).child(repo.name))
-      .when(!this.refinedChrome || this.width >= 240 || !connected, el => el.child(
-        div().text_size(10).text_color(connected ? (this.refinedChrome ? t.muted : t.dim) : t.ansi3)
-          .tooltip(connected ? repo.folder : 'Host offline').child(machine === 'ivm' ? 'IVM' : machine || 'Local')))
-      .child(IconButton({t,id:'new-task-'+repo.id,icon:'plus',iconSize:11,muted:true,label:'New task in '+repo.name,onClick:()=>openOverlay({mod:'task-spaces-refined',kind:'popup',width:540,height:0.85,props:{action:'create',entry:'repository',machine,folder:repo.folder}})}).size(ROW_END.status).opacity(.68).hover(e=>e.opacity(1)));
+    const mixed = this.mixed ? mixedSpaceRows(groups, mixedOrder) : null;
+    if(collapsed)return rows.length?(mixed ? projects(mixed) : groups.flatMap(group=>projects(group.rows))):
+      [this.machineLoading(null)?this.loadingRow(null,t,true):div().text_color(t.dim).child('–')];
+    const output=mixed ? projects(mixed, Boolean(reveal && !drag?.current?.active && !this.sessionDrag?.tracking), MIXED_GROUP) : groups.flatMap(group=>{
+      const {machine}=group;
+      const revealing=this.revealPath?.machine===machine;
+      const locate=revealing&&!drag?.current?.active&&!this.sessionDrag?.tracking;
+      const foldID=this.hostFoldID('spaces',machine);
+      const expanded=!this.spaceFolded(foldID)||revealing;
+      const content=!expanded?[]:group.rows.length?projects(group.rows,locate,machine):[this.machineLoading(machine)?this.loadingRow(machine,t,false):
+        div().px(8).py(10).text_color(t.dim).child('No Spaces yet.')];
+      return [this.machineHeader(machine,t,false,foldID,revealing),...content];
+    });
+    if (revealAnchor && this.revealScroll && this.revealScrolled !== reveal.requestId) {
+      this.revealScroll.scroll_to_item(aboveCount + output.indexOf(revealAnchor));
+      this.revealScrolled = reveal.requestId;
+      setShared('better-sidebar.revealed',reveal.requestId);
+    }
+    return output;
   }
 
   machineLoading(m) {
@@ -574,9 +647,30 @@ export class Spaces {
       .when(!collapsed, (el) => el.child("New task"));
   }
 
-  machineHeader(m, t, collapsed) {
+  hostFoldID(view,machine) { return `${view}-host:${machine??'local'}`; }
+
+  machineHeader(m, t, collapsed, foldID = null, revealing = false) {
     const machine = this.machines.find((k) => k.name === m);
     const connected = !m || machine?.state === "connected";
+    const disconnected = Boolean(m && machine?.state && !connected && machine.state !== "connecting");
+    const layout = machines().find((k) => k.name === m)?.layout;
+    const ready = connected && layout === "ready";
+    const name = m === "ivm" ? "IVM" : m ?? "Local";
+    const connection = (machine?.state ?? "asleep").replace(/_/g, " ");
+    const status = !connected ? `Not connected: ${connection}` : ready ? "Connected, layout ready" :
+      layout === "loading" ? "Connected, layout loading" : "Connected, layout not ready";
+    const folded = !revealing && (foldID ? this.spaceFolded(foldID) : this.folded.has(m));
+    const toggle=(_e,cx)=>{
+      if(revealing){this.revealPath=null;this.revealRequest=null;this.revealExpanded=null;}
+      if(foldID){
+        const state=shared(TREE_STATE)??{};
+        setShared(TREE_STATE,{...state,folded:{...state.folded,[foldID]:!folded}});
+      } else {
+        if(folded)this.folded.delete(m);else this.folded.add(m);
+        localStorage.setItem('machines.folded',JSON.stringify([...this.folded]));
+      }
+      cx.notify();
+    };
     const head = h_flex()
       .id(`machine-${m ?? "local"}`)
       .h(28)
@@ -589,12 +683,9 @@ export class Spaces {
       .text_color(t.dim)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => {
-        if (!this.folded.delete(m)) this.folded.add(m);
-        localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
-        cx.notify();
-      })
-      .child(Icon(this.folded.has(m)?"chevron-right":"chevron-down",11).id(`disclosure-machine-${m??"local"}`))
+      .tab_index(0).focus(s=>s.bg(t.selected)).on_click(toggle).on_key_down(onActivateKey(toggle))
+      .accessibility_label(`${name} · ${status} · ${folded ? "Collapsed" : "Expanded"}`)
+      .child(Icon(folded?"chevron-right":"chevron-down",11).id(`disclosure-machine-${m??"local"}`))
       .child(Icon(m ? "server" : "monitor", 13));
     if (collapsed) return head;
     return head
@@ -602,13 +693,13 @@ export class Spaces {
         div()
           .flex_1()
           .truncate()
-          .child(m==="ivm"?"IVM":m??"Local"),
+          .child(name),
       )
       .when(!connected, (el) =>
         el.child(
           div()
             .flex_none()
-            .child((machine?.state ?? "asleep").replace(/_/g, " ")),
+            .child(connection),
         ),
       )
       .when(connected && Boolean(m), (el) => el.child(div().id("setup-host-" + m).px(5)
@@ -618,14 +709,13 @@ export class Spaces {
           openOverlay({ mod: "worktree-close-refined", kind: "popup", width: 500, height: 260,
             props: { mode: "host", machine: m } });
         })))
-      .when(connected, (el) => el.child(this.machineAddButton(m, t)))
-      .child(
-        div()
-          .size(6)
-          .rounded(3)
-          .flex_none()
-          .bg(connected ? t.ansi2 : t.dim),
-      );
+      .when(connected && !foldID, (el) => el.child(this.machineAddButton(m, t)))
+      .when(disconnected, el => el.child(
+        Icon("server-off", 13)
+          .id(`machine-status-${m}`)
+          .text_color(t.ansi3)
+          .tooltip(`${name} · ${status}`),
+      ));
   }
 
   machineAddButton(m, t) {
@@ -648,8 +738,8 @@ export class Spaces {
   // name, and on the selected space how far it is from its remote.
   // The branch, quietly beside the name. main, master and the space's own name go without saying.
   branchName(g, name, t) {
-    const branch = g?.branch === "(detached)" ? "detached" : (g?.branch ?? "detached");
-    const shown = g && !USUAL_BRANCHES.has(branch) && branch !== name;
+    const branch = g?.detached ? `Detached at ${g.detached}` : g?.branch;
+    const shown = branch && !USUAL_BRANCHES.has(branch) && branch !== name;
     return div()
       .flex_1()
       .min_w(0)
@@ -674,26 +764,24 @@ export class Spaces {
       onClick: (cx, event) => {
         if (this.isPRLinkClick(event)) {
           const requests = shared(REQUESTS)?.requests ?? [];
-          const urls = new Set(requests.filter(pr => pr.spaces?.some(row => row.id === space.id)).map(requestURL));
+          const urls = new Set(requests.filter(pr => (space.checkout?pr.places:pr.spaces)?.some(row => row.id === space.id)).map(requestURL));
           for (const url of urls) if (url) cx.open_url(url);
           return;
         }
         setShared(REQUEST_FILTER, space.id);
+        rememberPanel("merge-requests");
         run("layout.select", { stack: "panel-body", child: "merge-requests" });
         run("layout.show", { id: "panel" });
       },
-    }).size(ROW_END.status).text_color(color).hover(el => el.bg(t.hover).text_color(t.foreground))
+    }).size(ROW_END.status).text_color(color).hover(el => rowControlHover(el, t))
       .tooltip(`${label}\n${shortcut}-click to open all in browser`);
   }
 
   // The branch and PR must describe the same checkout: the space's first
   // terminal, matching Herdr's space naming and worktree grouping semantics.
   checkoutStatus(w, ps = panes()) {
-    const folder = spaceFolder(w, ps);
-    const tabs = new Set((w.tabs ?? []).map((tab) => tab.id));
-    const branch =
-      ps.find((pane) => tabs.has(pane.tab) && pane.cwd === folder)?.branch ??
-      this.git[prPlaceKey(w.machine, folder)]?.branch;
+    const {folder,branch:liveBranch}=this.displayCheckout(w,ps,shared('task-spaces.hosts')??{});
+    const branch = liveBranch ?? this.git[prPlaceKey(w.machine, folder)]?.branch;
     const status = this.prObserver.entries.get(prPlaceKey(w.machine, folder));
     return status?.branch === branch ? status : null;
   }
@@ -703,7 +791,7 @@ export class Spaces {
   }
 
   // Keep ordinary clicks available to the enclosing space row. Modified link
-  // presses must stop both mouse events: the row selects on mouse-up, not click.
+  // presses must stop the row's click and must not start a Space drag.
   isPRLinkClick(event) {
     return window().platform === "macos"
       ? Boolean(event.modifiers?.platform)
@@ -787,44 +875,97 @@ export class Spaces {
   }
   // ── Expanded/compact rows and sidebar rendering ──────────────────────────
 
-  row({ w, i, g, tree, virtual, presentationRoot, members, paint, mrCount }, t, paneList, hosts=shared("task-spaces.hosts")??{}, folded=this.spaceFolded(w.id), avatars) {
+  strongHeader() {
+    return this.refinedChrome && (this.taskHeader === "strong" || this.taskHeader === "title");
+  }
+
+  glyphFold(machine) {
+    return this.refinedChrome && this.foldControl === "glyph" && hasSpaceMarker(machine);
+  }
+
+  symbolFold() {
+    return this.refinedChrome && (!this.foldControl || this.foldControl === "symbol");
+  }
+
+  disclosure(id, name, machine, folded, t, symbol, hidden, prefix = 'fold-space-', swap = null) {
+    const label = `${folded ? "Expand" : "Collapse"} ${name}`;
+    const indicator = symbol && div().relative().w(8).h(12).flex_none()
+      .children([false,true].map(closed => div().id(`fold-state-${id}-${closed}`).absolute().inset_0()
+        .opacity(folded === closed ? (closed ? 1 : .65) : 0)
+        .when(shared('better-sidebar.fold-motion') !== "off", el=>el.transition('opacity',100))
+        .child(Icon(closed ? "chevron-right" : "chevron-down",8))));
+    const button = h_flex().id(prefix + id).w(symbol ? 27 : swap ? 18 : 12).gap(1).flex_none().items_center().rounded(RADIUS.control)
+      .text_color(t.dim).cursor_pointer().tooltip(`${hostLabel(machine)} · ${label}`).accessibility_label(label)
+      .on_mouse_down("left",(_e,cx)=>cx.stop_propagation())
+      .on_mouse_up("left",(_e,cx)=>cx.stop_propagation())
+      .on_click((_e,cx)=>{cx.stop_propagation();this.toggleSpace(id,cx);})
+      .tab_index(0).focus(s=>s.opacity(1).bg(t.selected))
+      .on_key_down(onActivateKey((_e,cx)=>this.toggleSpace(id,cx)))
+      .opacity(hidden ? 0 : folded || symbol || swap ? 1 : .7).hover(e=>rowControlHover(e, t).opacity(1))
+      .when(Boolean(swap),el=>el.justify_center().on_hover((inside,cx)=>{
+        this.hoveredDisclosure = inside ? id : this.hoveredDisclosure === id ? null : this.hoveredDisclosure;
+        cx.notify();
+      }));
+    return symbol ? button.child(symbol).child(indicator) :
+      button.child(swap && !folded && this.hoveredDisclosure !== id ? swap :
+        this.refinedChrome ? Icon(folded ? "chevron-right" : "chevron-down",12) : folded ? "▸" : "▾");
+  }
+
+  newSessionControl(parent, props) {
+    if (this.refinedChrome && this.plusMode === "hidden") return div().w(ROW_END.status).flex_none();
+    const visible = !this.refinedChrome || this.plusMode !== "hover" || this.hoveredIsland?.space === parent;
+    return IconButton(props).size(ROW_END.status).opacity(visible ? .68 : 0)
+      .when(this.plusMode === "hover", el=>el.transition('opacity',100))
+      .tab_index(0).focus(e=>e.opacity(1).bg(props.t.selected))
+      .on_key_down(onActivateKey((_e,cx)=>props.onClick(cx)))
+      .hover(e=>rowControlHover(e, props.t).opacity(1));
+  }
+
+  row({ w, g, tree, taskParent, virtual, presentationRoot, members, paint, mrCount }, t, paneList, hosts=shared("task-spaces.hosts")??{}, folded=this.spaceFolded(w.id), avatars) {
     const status = virtual || this.requestsPanel ? null : this.checkoutStatus(w,paneList);
     const hasPRLine = Boolean(status?.error);
     // One row is lit: under the lists view, the focused agent beneath takes it.
     const lit = w.active && !this.quiet?.(w,folded);
     const context = spaceContext(w,g,hosts);
-    const branch = g?.branch?.replace(/^users\/[^/]+\//, "");
-    const caption = tree ? branch || "Branch unavailable" : this.refinedChrome ? branch : context.location;
+    const branch = g?.detached?`Detached at ${g.detached}`:g?.branch?.replace(/^users\/[^/]+\//, "");
+    const location = tree ? (branch ? (w.name===branch?'':w.name) : context.location) : [context.location,branch].filter(Boolean).join(' · ');
+    const caption = [location?.replace(/^(?:\/[^/]+){3,}\/([^/]+\/[^/]+)$/,"…/$1"),g?.rebasing?'Rebasing':''].filter(Boolean).join(' · ');
     const showCaption = (!virtual || presentationRoot) && Boolean(caption);
+    const mark = hasSpaceMarker(w.machine);
+    const titleInset = tree || mark ? this.symbolFold() ? 32 :
+      !tree && this.glyphFold(w.machine) ? 23 : SIDEBAR_TITLE_INSET : spaceTitleInset(w.machine);
+    const header = this.refinedChrome && !tree;
     const row = v_flex()
       .relative()
       .id(`space-${w.id}`)
+      .accessibility_label(w.name)
       .px(ROW_END.padding)
       .h((this.refinedChrome ? showCaption ? HEIGHT.rowTwo : HEIGHT.row : rowHeight({ tree })) + (hasPRLine ? 22 : 0))
       .flex_none()
       .justify_center()
       .rounded(8)
+      .when(header && !lit && this.headerStyle === "wash", el=>el.bg(t.foreground+'10'))
+      .when(header && this.headerStyle === "line", el=>el.child(div().absolute()
+        .left(8).right(8).bottom(0).h(1).bg(t.foreground+'24')))
       .when(lit, (el) => el.bg(paint?.selected||t.selected))
       .when(this.sessionDrag?.current?.target===w.id,e=>e.border(1).border_color(t.accent))
-      .when(!lit, (el) => el.hover((s) => s.bg(paint?.hover||t.hover)))
-      .when(this.draggingSpace && this.pressed === i && this.over !== i, el=>el.opacity(.5))
+      .when(!lit, (el) => el.hover((s) => s.bg(paint?.hover || (this.refinedChrome ? t.foreground+'14' : t.hover))))
       .on_mouse_down("right", (_e,cx) => {cx.stop_propagation();this.menu(w);})
-      .child(this.rowTitle(w,tree,t,virtual,members,status,context.folder,folded,avatars,mrCount))
+      .child(this.rowTitle(tree&&branch?{...w,name:branch}:w,tree,t,virtual,members,status,context.folder,folded,avatars,mrCount,taskParent))
       .when(showCaption, el=>el.child(
-        div().id(`space-context-${w.id}`).pl(22).min_w(0).truncate()
-          .text_size(this.refinedChrome ? TEXT.badge : TEXT.caption).text_color(this.refinedChrome ? t.muted : t.dim)
-          .when(this.refinedChrome, label => label.opacity(.8))
+        div().id(`space-context-${w.id}`).pl(this.refinedChrome ? titleInset : 22).min_w(0).truncate()
+          .text_size(TEXT.caption).text_color(t.muted)
           .tooltip(`${context.location}${g?.branch ? "\n"+g.branch : ""}`)
           .child(caption)
       ))
       .when(hasPRLine, (el) => el.child(this.prLine(w, t, Boolean(tree), status)));
-    if (this.draggingSpace && this.over === i && this.pressed !== i)
-      row.child(this.dropLine(i, t));
     const activate = () => this.openSpace(w, members);
-    const dragged = virtual ? row.cursor_pointer().on_click(activate) : this.withDragging(row, w, i, activate);
+    row.tab_index(0).focus(s=>s.bg(t.selected)).on_key_down(onActivateKey(activate));
+    const dragged = this.withDragging(row, w, !tree, activate);
     // Nested under the lists view, a worktree hangs from its main space's line.
     if (!(tree && this.under)) return dragged;
-    if (this.refinedChrome) return h_flex().pl(SPACE.row).child(dragged.flex_1().min_w(0));
+    if (this.refinedChrome) return this.fadeChild(spaceChild(dragged,sidebarIndent(1,true),this.childInset,t,
+      this.hoveredIsland?.space === taskParent && !this.sessionDrag?.tracking,this.glyphFold(w.machine)),w.id,taskParent);
     return h_flex().child(Rail(tree.startsWith("└") ? "└" : "├", 14,t)).child(dragged.flex_1().min_w(0));
   }
 
@@ -851,94 +992,75 @@ export class Spaces {
     else if (candidates.length) run("space.select", {id: candidates[0].id});
   }
 
-  // Where the dragged space would land.
-  dropLine(i, t) {
-    return div()
-      .absolute()
-      .left(0)
-      .right(0)
-      .h(2)
-      .bg(t.accent)
-      .when(this.pressed < i, (line) => line.bottom(0))
-      .when(this.pressed > i, (line) => line.top(0));
-  }
-
-  // Press to select or start a drag; spaces only move within their machine.
   clearSpaceDrag(cx) {
-    const painted=this.draggingSpace;
-    this.pressed=null;this.over=null;this.pressedSpace=null;this.pressPoint=null;this.draggingSpace=false;
-    if(painted)cx.notify();
+    if (this.spaceDrag?.clear()) cx.notify();
   }
 
-  armDrag(event,cx) {
-    const directory=this.directoryDrag;
-    if(directory) {
-      const point=event.position;
-      if(!directory.active&&point&&Math.hypot(point.x-directory.start.x,point.y-directory.start.y)>=6) {
-        directory.active=true;
+  spaceDragUpdate(event, cx) {
+    if (!this.spaceDrag.current) return;
+    if (event.pressed_button !== 'left') this.clearSpaceDrag(cx);
+    else if (this.spaceDrag.update(event, this.scroll.offset().y)) cx.notify();
+  }
+
+  spaceDragRelease(event, cx) {
+    if (!this.spaceDrag.current) return;
+    const move = this.spaceDrag.drop(event, this.scroll.offset().y, spaces());
+    if (move) {
+      const pending = this.spaceDrag.pending;
+      cx.timer.after(1200, cx => {
+        if (this.spaceDrag.pending !== pending) return;
+        this.spaceDrag.pending = null;
         cx.notify();
-        cx.timer.after?.(15000,cx=>{if(this.directoryDrag===directory)this.clearDirectoryDrag(cx);});
-      }
-      return;
+      });
+      if (move.order) setShared(MIXED_ORDER,saveMixedOrder(shared(MIXED_ORDER) ?? [],move.order));
+      else run('space.move', move);
     }
-    const start=this.pressPoint,point=event.position;
-    if(!start||!point||this.draggingSpace||Math.hypot(point.x-start.x,point.y-start.y)<6)return;
-    this.draggingSpace=true;
-    cx.notify();
+    if (this.spaceDrag.suppressClick) cx.notify();
   }
 
-  withDragging(row, w, i, activate) {
-    return row
-      .on_mouse_down("left", e => {
-        this.pressed=i;this.pressedSpace=w;this.pressPoint=e?.position;
-        this.over=null;this.draggingSpace=false;
+  withDragging(row, w, root, activate) {
+    return row.cursor_pointer()
+      .on_mouse_down('left', event => {
+        if (root) this.spaceDrag.begin(w, event, this.scroll.offset().y, settings()?.zoom || 1,
+          this.mixed ? MIXED_GROUP : w.machine ?? null);
+        else this.spaceDrag.suppressClick = false;
       })
-      .when(this.draggingSpace||this.sessionDrag?.tracking,el=>el.on_mouse_move((e,cx)=>{
-        if(this.sessionDrag?.tracking){cx.stop_propagation();this.sessionDrag.over(w.id,e,cx);return;}
-        const source=this.pressedSpace;
-        if(!this.draggingSpace||!source)return;
-        const over=(source.machine??null)===(w.machine??null)?i:null;
-        if(this.over!==over){this.over=over;cx.notify();}
+      .when(this.sessionDrag?.tracking, el=>el.on_mouse_move((event,cx)=>{
+        cx.stop_propagation();this.sessionDrag.over(w.id,event,cx);
       }))
-      .on_mouse_up("left",(e,cx)=>{
-        if(this.sessionDrag?.drop(w.id,e,cx))return;
-        const source=this.pressedSpace,from=this.pressed,dragging=this.draggingSpace;
-        this.clearSpaceDrag(cx);
-        if(!source)return;
-        if(dragging&&from!==i&&(source.machine??null)===(w.machine??null)){
-          const ps=panes(),sourceGit=this.git[checkoutKey(source,ps)],targetGit=this.git[checkoutKey(w,ps)];
-          if(sourceGit?.linked&&sourceGit.repo===targetGit?.repo)
-            openOverlay({mod:'task-spaces-refined',kind:'popup',width:540,height:0.85,props:{action:'manage',space:w.id,sourceSpace:source.id}});
-          else run('space.move',{id:source.id,index:i+1});
-        } else if(!dragging&&from===i)activate();
+      .on_mouse_up('left',(event,cx)=>this.sessionDrag?.drop(w.id,event,cx))
+      .on_click(() => {
+        if (!this.spaceDrag.suppressClick && !this.spaceDrag.current?.active && !this.sessionDrag?.suppressClick()) activate();
       });
   }
 
-  rowTitle(w, tree, t, virtual = false, members = [], status, folder, folded=this.spaceFolded(w.id), avatars, mrCount) {
+  rowTitle(w, tree, t, virtual = false, members = [], status, folder, folded=this.spaceFolded(w.id), avatars, mrCount, taskParent) {
     const request = virtual ? null : this.requestsPanel
       ? this.requestBadge(w, mrCount, t) : this.prBadge(w, t, false, status);
+    const glyph = !tree && this.glyphFold(w.machine);
+    const hidden = this.refinedChrome && !tree && this.foldControl === "hover" && !folded && this.hoveredIsland?.space !== w.id;
+    const marker = tree ? (this.refinedChrome ? sidebarIcon(Icon("branch",13).text_color(t.dim)) :
+      Icon("branch",13).text_color(t.dim)) : hasSpaceMarker(w.machine) ? this.avatar(w,t,avatars) : null;
+    const symbol = this.symbolFold() ? marker : null;
     return h_flex()
       .gap(5)
       .items_center()
-      .child(div().id(`fold-space-${w.id}`).w(12).flex_none().text_color(t.dim).cursor_pointer()
-        .on_mouse_down("left",(_e,cx)=>cx.stop_propagation())
-        .on_mouse_up("left",(_e,cx)=>cx.stop_propagation())
-        .on_click((_e,cx)=>{cx.stop_propagation();this.toggleSpace(w.id);})
-        .opacity(folded?1:.7).hover(e=>e.opacity(1).text_color(t.foreground))
-        .child(this.refinedChrome ? Icon(folded ? "chevron-right" : "chevron-down", 12) : folded ? "▸" : "▾"))
-      .when(Boolean(tree), (el) => el.when(!this.under, (e) => e.pl(22)).child(Icon("branch", 13).text_color(t.dim)))
-      .when(!tree, (el) => el.child(this.avatar(w,t,avatars)))
+      .when(Boolean(tree) && !this.under, el=>el.pl(22))
+      .child(this.disclosure(w.id,w.name,w.machine,folded,t,symbol,hidden,'fold-space-',glyph ? marker : null))
+      .when(Boolean(marker) && !symbol && !glyph, el=>el.child(marker))
       .child(
-        div().id(`space-name-${w.id}`).flex_1().min_w(0).truncate().tooltip(folder? w.name+"\n"+folder : w.name).text_color(t.foreground).child(w.name),
+        div().id(`space-name-${w.id}`).flex_1().min_w(0).truncate().tooltip(folder? w.name+"\n"+folder : w.name).text_color(!workspaceStyle().classic && w.active && !tree?t.accent:t.foreground)
+          .when(this.strongHeader(), el=>tree ? el.font_medium() : el.font_semibold())
+          .when(this.refinedChrome && !tree && this.taskHeader === "title", el=>el.text_size(workspaceStyle().classic?14:15)).child(w.name),
       )
       .when(folded,el=>el.child(this.statusCounts(members?.length?members:[w.id],t)))
       .child(h_flex().gap(ROW_END.gap).flex_none().items_center()
         .when(Boolean(request),el=>el.child(h_flex().min_w(ROW_END.time).justify_end().child(request)))
-        .child(IconButton({t,id:'new-session-'+w.id,icon:'plus',iconSize:11,muted:true,label:'New session in '+w.name,onClick:()=>openOverlay({mod:'task-spaces-refined',kind:'popup',width:540,height:0.85,props:{action:'create',entry:!tree&&(shared('task-spaces.hosts')??{})[w.machine||'local']?.tasks?.[(w.contextSpace||w.id).replace(w.machine?w.machine+'/':'','')]?'task':'worktree',space:w.contextSpace||w.id,machine:w.machine??null}})}).size(ROW_END.status).opacity(.68).hover(e=>e.opacity(1))));
+        .child(this.newSessionControl(taskParent??w.id,{t,id:'new-session-'+w.id,icon:'plus',iconSize:11,muted:true,label:'New session in '+w.name,onClick:()=>openOverlay({mod:'task-spaces-refined',kind:'popup',width:540,height:0.85,props:{action:'create',entry:!tree&&(shared('task-spaces.hosts')??{})[w.machine||'local']?.tasks?.[(w.contextSpace||w.id).replace(w.machine?w.machine+'/':'','')]?'task':'worktree',space:w.contextSpace||w.id,machine:w.machine??null}})})));
   }
 
-  avatar(w, t, avatars=shared("space.colors")??{}) {
-    return SpaceAvatar(w, t, avatars);
+  avatar(w, t, avatars=shared("space.colors")??{}, rail = false) {
+    return SpaceAvatar(w, t, avatars, rail);
   }
 
   compact({ w, i, members }, t, mrCount) {
@@ -948,12 +1070,16 @@ export class Spaces {
       const label = { blocked: "Needs input", done: "Unread", working: "Working" }[status];
       const active = w.active || members?.includes(focused()?.space);
       return h_flex().id(`space-${w.id}`).h(HEIGHT.row).gap(4)
-      .flex_none().items_center().justify_center().rounded(RADIUS.control).cursor_pointer().tooltip(w.name)
+      .flex_none().items_center().justify_center().rounded(RADIUS.control).cursor_pointer().tooltip(`${w.name} · ${hostLabel(w.machine)}`)
       .accessibility_label(label ? `${w.name} · ${label}` : w.name)
       .when(active === true, el => el.bg(t.selected))
       .when(active !== true, el => el.hover(s => s.bg(t.hover)))
       .on_click(() => this.openSpace(w, members))
-      .child(div().relative().child(this.avatar(w, t))
+      .tab_index(0).focus(s=>s.bg(t.selected)).on_key_down(onActivateKey(()=>this.openSpace(w,members)))
+      .child(h_flex().relative().gap(4).items_center()
+        .when((this.width??0)>=68 && hasSpaceMarker(w.machine),el=>el.child(this.avatar(w,t,undefined,true)))
+        .child(div().text_size(TEXT.small).font_medium().text_color(active?t.foreground:t.muted)
+          .child(w.name.trim().split(/\s+/).slice(0,2).map(word=>[...word][0]).join("").toUpperCase() || String(i+1)))
         .when(Boolean(status), el => el.child(
           div().size(6).absolute().top(0).right(0).rounded(4).bg(t[status]))));
     }
@@ -976,24 +1102,6 @@ export class Spaces {
       .when(!badge, (el) => el.child(div().text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
-  // Share avatar colors with Herdr's own space menus. Do this during data
-  // synchronization, never render: setShared itself schedules a redraw.
-  updateColors(sp) {
-    const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
-    const ids = new Set(sp.map((p) => p.id));
-    const kept = Object.fromEntries(
-      Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)),
-    );
-    let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
-    for (const p of sp) {
-      if (kept[p.id] || p.name === "~") continue;
-      const uses = (c) => Object.values(kept).filter((v) => v === c).length;
-      kept[p.id] = palette.reduce((best, c) => (uses(c) < uses(best) ? c : best));
-      changed = true;
-    }
-    if (changed) setShared("space.colors", kept);
-  }
-
   collapsed() {
     return (this.width ?? findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
   }
@@ -1005,7 +1113,7 @@ export class Spaces {
       .id("better-sidebar-root")
       .size_full()
       .min_h(0)
-      .bg(t.chrome)
+      .bg(sidebarSurface(t))
       .text_size(TEXT.body)
       .on_size_change((size, cx) => this.resized(size, cx))
       .child(this.header(t, collapsed))
@@ -1044,15 +1152,24 @@ export class Spaces {
 
   body(t, collapsed, snapshot) {
     const above = this.above?.() ?? [];
-    return SidebarScroll("spaces-list",v_flex()
-      .px(10)
-      .pt(4)
+    const scroll = SidebarScroll("spaces-list",v_flex()
+      .px(workspaceStyle().classic?10:collapsed?8:workspaceStyle().glass?14:4)
+      .pt(workspaceStyle().islands?0:4)
       .pb(14)
-      .on_mouse_up("left", (_e,cx)=>{this.clearSpaceDrag(cx);this.clearDirectoryDrag(cx);})
-      .on_mouse_down_out((_e,cx)=>{this.clearSpaceDrag(cx);this.clearDirectoryDrag(cx);})
-      .when(!this.sessionDrag,el=>el.on_mouse_move((e,cx)=>this.armDrag(e,cx)))
-      .when(Boolean(this.revealScroll),el=>el.track_scroll(this.revealScroll))
+      .on_mouse_down_out((_e,cx)=>this.clearSpaceDrag(cx))
+      .when(Boolean(this.scroll),el=>el.track_scroll(this.scroll))
       .children(above)
       .children(this.grouped(t, collapsed, snapshot, above.length)));
+    if (collapsed || !this.spaceDrag) return scroll;
+    const drag = this.spaceDrag.preview;
+    return v_flex().id("space-drag-surface").relative().flex_1().min_h(0)
+      .on_window_mouse_move((event,cx)=>this.spaceDragUpdate(event,cx))
+      .on_window_mouse_up('left',(event,cx)=>this.spaceDragRelease(event,cx))
+      .child(scroll)
+      .when(drag?.target != null, el=>el.child(
+        h_flex().id("space-drag-preview").absolute().left(10).right(10).top(drag.previewTop)
+          .h(34).px(9).gap(7).items_center().rounded(8).border(1).border_color(t.accent).bg(t.raised)
+          .when(hasSpaceMarker(drag.space.machine), preview=>preview.child(this.avatar(drag.space,t)))
+          .child(div().min_w(0).truncate().text_color(t.foreground).child(drag.space.name))));
   }
 }

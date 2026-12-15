@@ -1,3 +1,4 @@
+import { workspaceStyle } from "../ui-kit.js";
 // Toolbar action buttons, and the ⋮ menu that lists the hidden ones with a pin.
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
@@ -18,7 +19,7 @@ export const menuMethods = {
     const tooltip = entry.tooltip ?? label;
     const refined = this.config().refinedChrome;
     const iconOnly = !menu && this.config().mode === "panel-toolbar" &&
-      (this.width ?? 368) < (refined ? 360 : 350) && entry.icon;
+      (this.width ?? 368) < (refined ? (workspaceStyle().classic ? 360 : 282) : 350) && entry.icon;
     const dropHere =
       !menu && drag?.active && drag.target?.kind === "toolbar" && drag.target.id === entry.id;
     const button = h_flex()
@@ -29,10 +30,10 @@ export const menuMethods = {
       .gap(5)
       .flex_none()
       .items_center()
-      .rounded(6)
+      .rounded(workspaceStyle().radius)
       .when(menu, (el) => el.w_full())
       .text_size(refined ? TYPE.control : menu ? TEXT.menu : TEXT.button)
-      .bg(active ? t.selected : menu ? t.popover : t.chrome)
+      .bg(active ? t.selected : menu ? t.popover : workspaceStyle().classic ? t.chrome : "#00000000")
       .text_color(active ? t.foreground : t.muted)
       .tooltip(menu ? `${tooltip} · Drag out or pin to show in toolbar` : tooltip)
       .accessibility_label(label)

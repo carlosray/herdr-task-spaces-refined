@@ -1,14 +1,23 @@
 // The button that hides and shows the right panel, in its own small block beside
 // the tab bar, and the key command that does the same.
+import { toggleZen, rememberPanel } from "../zen.js";
 import { h_flex } from "gpui-base";
 import { theme, run, props, layout, nextCommand } from "herdr";
 import { findNode } from "./find-node.js";
 import { IconButton } from "./ui.js";
+import { SpaceNavigation } from "./navigation.js";
 
 export class PanelToggle {
   init(_props, cx) {
+    const navigation = new SpaceNavigation();
     cx.spawn(async () => {
-      for (;;) if ((await nextCommand()) === "toggle-panel") this.toggle();
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "zen") toggleZen();
+        else if (command === "toggle-panel") this.toggle();
+        else if (command === "space-prev") navigation.move(-1);
+        else if (command === "space-next") navigation.move(1);
+      }
     });
   }
 
@@ -19,6 +28,7 @@ export class PanelToggle {
   // Hide the container, not its active child, so reopening keeps the selection.
   toggle() {
     const panel = this.panel();
+    if (panel) rememberPanel(panel.hidden ? true : null);
     if (panel) run("layout.toggle", { id: panel.id });
   }
 

@@ -4,8 +4,8 @@ import { v_flex, h_flex, InputState, TextareaState, Textarea } from "gpui-base";
 import { exec, home, theme, terminals, spaces, run, notify, watchFolder, checking } from "herdr";
 import { Selection } from "./launcher/selection.js";
 import { button as sharedButton, dialogIcon, dialogInput, trackInputFocus } from "./launcher/ui.js";
-import { automationInput, automationSpace, automationRows, promptArguments, expandPrompt, SUPPORTED_AUTOMATION_AGENTS } from "./model.js";
-import { TYPE, HEIGHT, RADIUS, SPACE, ICON_SIZE, cardHeader, controlState, iconControl } from "./ui-kit.js";
+import { automationInput, automationSpace, automationSpaceName, automationRows, promptArguments, expandPrompt, SUPPORTED_AUTOMATION_AGENTS } from "./model.js";
+import { TYPE, HEIGHT, RADIUS, SPACE, ICON_SIZE, panelSurface, cardHeader, controlState, iconControl } from "./ui-kit.js";
 
 const PRESETS = [["Hourly", "0 * * * *"], ["Every morning", "0 9 * * *"], ["Weekdays 9:00", "0 9 * * 1-5"], ["Mondays 9:00", "0 9 * * 1"]];
 const FINISHED = new Set(["done", "failed", "cancelled", "missed", "skipped"]);
@@ -55,7 +55,7 @@ export default class Automations extends View {
     cx.spawn(async cx => { try { await this.cli(args,input); done?.(); } catch(e) { this.note = String(e.message ?? e); } finally { this.acting = false; await this.refresh(cx); cx.notify(); } });
   }
   runProblem(a) {
-    return !a ? "This automation no longer exists." : a.disabled ? "This automation is inactive. Activate it before running." : this.liveFor(a.name) ? "This automation is already running." : !automationSpace(a,spaces()) ? "Edit this automation to select an available destination." : this.acting ? "An automation action is in progress." : "";
+    return !a ? "This automation no longer exists." : a.disabled ? "This automation is inactive. Activate it before running." : this.liveFor(a.name) ? "This automation is already running." : !automationSpaceName(a) && !automationSpace(a,spaces()) ? "Edit this automation to select an available destination." : this.acting ? "An automation action is in progress." : "";
   }
   trigger(a,cx) {
     this.note = this.runProblem(a);
@@ -136,7 +136,7 @@ export default class Automations extends View {
     return controlState(h_flex().id(id).h(HEIGHT.control).px(SPACE.small).gap(SPACE.icon).flex_none().items_center()
       .rounded(RADIUS.control).cursor_pointer().accessibility_label(label).tooltip(label)
       .on_click((_e,cx)=>{cx.stop_propagation();toggle(cx);})
-      .child(div().text_size(TYPE.meta).text_color(on?t.ansi2:t.muted).child(on?"Active":"Inactive"))
+      .child(div().text_size(TYPE.meta).text_color(t.muted).child(on?"On":"Off"))
       .child(h_flex().w(HEIGHT.control).h(SPACE.section).rounded(RADIUS.surface).p(2).bg(on?t.accent:t.input)
         .when(on,e=>e.justify_end()).child(div().size(ICON_SIZE.mini).rounded(SPACE.icon).bg(t.background))), t);
   }
@@ -161,8 +161,7 @@ export default class Automations extends View {
   }
   render(cx) {
     const t=theme(),back=this.view.kind!=="list";
-    const root=v_flex().id("automations").size_full().min_h(0).bg(t.background).rounded(RADIUS.card)
-      .overflow_hidden().border_1().border_color(t.border).text_color(t.foreground).text_size(TYPE.body)
+    const root=panelSurface(v_flex().id("automations"),t)
       .track_focus(this.handle).focus(s => s.border_color(t.accent));
     if(back)root.child(cardHeader(t)
       .child(iconControl(t, "Back to automations", dialogIcon("chevron-left"))
@@ -194,12 +193,13 @@ export default class Automations extends View {
   }
   row(a,t) {
     const sp=automationSpace(a,spaces()),live=this.liveFor(a.name);
-    const runReason=a.disabled?"Activate this automation before running.":live?"This automation is already running.":this.acting?"An automation action is in progress.":!sp?"Edit this automation to select an available destination.":"";
+    const spaceName=sp?.name ?? automationSpaceName(a);
+    const runReason=a.disabled?"Activate this automation before running.":live?"This automation is already running.":this.acting?"An automation action is in progress.":!spaceName?"Edit this automation to select an available destination.":"";
     const nextRun = next(a.next);
     const sub = live ? "Running" : a.disabled ? "" : a.manual ? "On demand"
       : [human(a.cron), nextRun ? `Next run ${nextRun}` : ""].filter(Boolean).join(" · ");
-    const target = [sp?.name, a.machine || "Local", a.agent || a.template, a.model].filter(Boolean).join(" · ");
-    const meta = [sp ? "" : "Destination unavailable", sub, target].filter(Boolean).join(" · ");
+    const target = [spaceName, a.machine || "Local", a.agent || a.template, a.model].filter(Boolean).join(" · ");
+    const meta = spaceName ? [target,sub,sp ? "" : "Opens on run"].filter(Boolean).join(" · ") : "Choose a destination to run";
     const runLabel = `Run ${a.name}`;
     const play = svg("mods/automations-refined/play.svg").size(ICON_SIZE.control);
     const runButton = runReason
@@ -212,9 +212,10 @@ export default class Automations extends View {
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().tooltip(a.name).child(a.name))
         .child(div().id(sp ? `auto-${a.name}-meta` : `unavailable-${a.name}`).min_w(0).truncate().text_size(TYPE.meta)
-          .text_color(!sp ? t.ansi3 : live ? t.working : t.muted)
+          .text_color(!spaceName ? t.ansi3 : live ? t.working : t.muted)
           .tooltip(meta).child(meta)))
-      .child(this.switch_(`enabled-${a.name}`,!a.disabled,t,cx=>this.act(cx,[a.disabled?"resume":"pause",a.name])))
+      .when(Boolean(spaceName),el=>el.child(this.switch_(`enabled-${a.name}`,!a.disabled,t,cx=>this.act(cx,[a.disabled?"resume":"pause",a.name]))))
+      .when(!spaceName,el=>el.child(this.button("fix-destination-"+a.name,"Edit",cx=>this.edit(a.name,cx),{variant:"ghost"})))
       .child(runButton.id(`run-${a.name}`)), t);
   }
   historyRow(r,t) {
@@ -247,7 +248,7 @@ export default class Automations extends View {
     const sp=automationSpace(a,spaces());const recent=this.runs.filter(r=>r.automation===a.name&&r.status!=="scheduled");
     return v_flex().p(SPACE.card).gap(SPACE.row).child(this.row(a,t))
       .child(h_flex().gap(SPACE.icon).child(this.button("automation-edit","Edit",cx=>this.edit(a.name,cx))).child(this.button("automation-delete",this.deleting===a.name?"Confirm delete":"Delete",cx=>{if(this.deleting!==a.name){this.deleting=a.name;cx.notify();return;}this.act(cx,["rm",a.name],()=>{this.view={kind:"list"};this.deleting=null;});},{danger:true})))
-      .child(div().text_size(TYPE.meta).text_color(t.muted).child(`Space: ${sp?.name??"Unavailable"}${a.machine?` (${a.machine})`:""}`))
+      .child(div().text_size(TYPE.meta).text_color(t.muted).child(`Space: ${sp?.name??automationSpaceName(a)??"Unavailable"}${a.machine?` (${a.machine})`:""}`))
       .child(div().p(SPACE.row).bg(t.raised).rounded(RADIUS.control).whitespace_normal().text_size(TYPE.control).child(a.prompt||a.workflow||""))
       .child(div().pt(SPACE.small).text_size(TYPE.meta).text_color(t.muted).child("Recent runs"))
       .child(v_flex().children(recent.length?recent.slice(0,30).map(r=>this.historyRow(r,t))

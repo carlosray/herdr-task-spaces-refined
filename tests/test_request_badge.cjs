@@ -12,7 +12,7 @@ const badgeCounts = { open: 1, closed: 1, merged: 1 };
 
 function element() {
   const handlers = {};
-  const node = new Proxy({ handlers }, {
+  const node = new Proxy({ handlers, style: {} }, {
     get(target, prop) {
       if (prop in target) return target[prop];
       if (prop === 'when') return (condition, apply) => condition ? (apply(node) ?? node) : node;
@@ -21,17 +21,19 @@ function element() {
         return (_button, callback) => { handlers[prop] = callback; return node; };
       }
       if (prop === 'tooltip') return value => { target.hint = value; return node; };
+      if (prop === 'hover') return callback => { handlers.hover = callback; return node; };
+      if (prop === 'bg' || prop === 'text_color') return value => { target.style[prop] = value; return node; };
       return () => node;
     },
   });
   return node;
 }
 
-function renderBadge(platform = 'macos') {
+function renderBadge(platform = 'macos', group = false) {
   const actions = [], urls = [];
   let stopped = 0;
   const requests = [
-    { provider: 'gitlab', url: gitlab + '42', state: 'OPEN', spaces: [checkout, other] },
+    { provider: 'gitlab', url: gitlab + '42', state: 'OPEN', spaces: [checkout, other], places: [{id:'visual',space:checkout.id,folder:'/tree'}] },
     { provider: 'github', url: github + '12', state: 'MERGED', spaces: [checkout] },
     { provider: 'gitlab', url: gitlab + '41', state: 'CLOSED', spaces: [checkout] },
     { provider: 'gitlab', url: gitlab + '42', state: 'OPEN', spaces: [checkout] },
@@ -40,18 +42,20 @@ function renderBadge(platform = 'macos') {
   ];
   const state = vm.createContext({
     div: element, svg: element,
+    rememberPanel:value=>assert.equal(value,"merge-requests"),
     window: () => ({ platform }),
     shared: key => key === 'better-sidebar.merge-requests' ? { requests } : undefined,
     setShared: (key, value) => actions.push(['filter', key, value]),
     run: name => actions.push(['command', name]),
   });
-  for (const path of ['git/requests-index.js', 'views/ui.js', 'views/spaces.js']) {
+  for (const path of ['git/requests-index.js', 'host-icons.js', 'views/ui.js', 'views/spaces.js']) {
     const base = join(__dirname, '..', 'mods', 'better-sidebar-refined');
     const code = readFileSync(join(base, path), 'utf8')
       .replace(/^import [\s\S]*?;\n/gm, '').replace(/^export (?:default )?/gm, '');
     vm.runInContext(code, state);
   }
-  const badge = vm.runInContext('new Spaces()', state).requestBadge(checkout, badgeCounts, {});
+  const theme = { foreground: '#aabbcc', hover: '#282b30' };
+  const badge = vm.runInContext('new Spaces()', state).requestBadge(group ? {id:'visual',name:'tree',checkout:true} : checkout, badgeCounts, theme);
   const cx = {
     stop_propagation() { stopped++; },
     open_url(url) { urls.push(url); },
@@ -74,6 +78,13 @@ test('Command-click opens every distinct valid URL assigned to the exact worktre
   assert.match(ui.badge.hint, /Cmd-click to open all in browser/);
 });
 
+test('MR badge hover has its own translucent fill over the parent row', () => {
+  const style = element();
+  renderBadge().badge.handlers.hover(style);
+  assert.equal(style.style.bg, '#aabbcc20');
+  assert.equal(style.style.text_color, '#aabbcc');
+});
+
 test('ordinary click keeps the Space filter and the MRs panel action', () => {
   const ui = renderBadge();
   ui.click({});
@@ -83,6 +94,12 @@ test('ordinary click keeps the Space filter and the MRs panel action', () => {
     ['command', 'layout.select'],
     ['command', 'layout.show'],
   ]);
+});
+
+test('checkout badge opens only requests for the exact visual checkout', () => {
+  const ui = renderBadge('macos',true);
+  ui.click({platform:true});
+  assert.deepEqual(ui.urls,[gitlab+'42']);
 });
 
 test('non-Mac modified links use the existing Control-click convention', () => {

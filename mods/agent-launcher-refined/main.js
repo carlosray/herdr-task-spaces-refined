@@ -2,7 +2,7 @@
 // Copyright (c) 2026 the Over9k authors; see license-over9k.txt.
 import { View, div, svg, image } from 'gpui-kit';
 import { v_flex, h_flex, InputState, ScrollHandle } from 'gpui-base';
-import { theme, props, appHome, readTextFile, exec, run, openOverlay, closeOverlay, shared, setShared } from 'herdr';
+import { focused, theme, props, appHome, readTextFile, exec, run, openOverlay, closeOverlay, shared, setShared } from 'herdr';
 import { Selection } from './selection.js';
 import { button, dialogHeader, dialogIcon, dialogInput, loadingSpinner } from './ui.js';
 import { TYPE, HEIGHT, RADIUS, SPACE, ICON_SIZE } from './ui-kit.js';
@@ -10,11 +10,27 @@ import { normalizeModels, sessionTitle, supportsModel, validModel } from './mode
 import { MenuRow } from './over9k-ui.js';
 
 const TERMINAL={key:'terminal',name:'Terminal'};
+const REQUESTS='agent-launcher.checkout-requests';
+
+async function openCheckoutTab(job,machine,cx) {
+  const args=['worktree-job','--args',JSON.stringify(job)];
+  let start=true;
+  for(;;) {
+    const response=await exec('herdr-task',start?[...args,'--retry']:args,{on:machine,timeout:15000});
+    let result;
+    try{result=JSON.parse(response.stdout);}catch{throw new Error(response.stderr?.trim()||'No valid checkout launch response. Retry this launch.');}
+    if(response.code!==0||result.error)throw new Error(result.error||response.stderr||'Checkout launch failed.');
+    if(!result.working)return result;
+    start=false;
+    await new Promise(resolve=>cx.timer.after(1000,resolve));
+  }
+}
 
 export default class AgentLauncher extends View {
   init(given,cx) {
     const p=props()??given??{};
     this.newSpace=p.newSpace===true;
+    this.revealSession=p.revealSession===true&&!this.newSpace;
     this.fixedSpace=Boolean(p.fixedSpace);
     this.taskSessionTitle=this.fixedSpace&&!this.newSpace&&typeof p.taskSessionTitle==='string'?p.taskSessionTitle.trim():'';
     this.returnContext=p.returnContext;
@@ -72,7 +88,23 @@ export default class AgentLauncher extends View {
   spaceValue() {
     const target=this.selector.destination();
     return {space:this.newSpace?null:target,folder:target?.folder,machine:target?.machine,
+      conflict:target&&this.selector.checkoutConflict(target),
       error:target?this.selector.destinationError(target):'Choose an existing Space.'};
+  }
+  conflictActions(target) {
+    const {conflict}=target;
+    return [
+      ...(conflict.canAllocate?[{id:'allocate',label:`New worktree in ${conflict.task.name??target.space.name}`}]:[]),
+      ...(conflict.canOpen?[{id:'owner',label:`New session in ${conflict.ownerName}`}]:[]),
+    ];
+  }
+  chooseConflict(action,cx) {
+    const conflict=this.spaceValue().conflict;
+    if(conflict&&this.selector.chooseCheckoutConflict(conflict,action,cx)){
+      this.conflictIndex=0;
+      this.error=null;
+      this.focusTools(cx);
+    }
   }
   next(cx) {
     if(this.starting)return;
@@ -97,7 +129,8 @@ export default class AgentLauncher extends View {
     this.page='agents';this.showCustom=false;this.focusTools(cx);this.error=null;cx.notify();
   }
   changeDestination(cx) {
-    if(!this.returnContext||this.starting)return;
+    const target=this.selector.destination();
+    if(this.newSpace||!target?.id||this.starting)return;
     let agent=this.selector.agentId;
     if(this.page==='title')agent=this.chosen?.key??agent;
     else if(this.page==='agents'&&!this.selector.loading)agent=this.currentAgent()?.key??agent;
@@ -105,7 +138,8 @@ export default class AgentLauncher extends View {
     const overlay=props()?.overlay;
     try {
       openOverlay({mod:'task-spaces-refined',kind:'popup',width:540,height:.85,
-        props:{...this.returnContext,agent,model,title:this.title.value()}});
+        props:{action:'create',picker:'session',space:target.id,machine:target.machine??null,folder:target.folder,
+          taskSpace:this.returnContext?.taskSpace,taskSessionTitle:this.taskSessionTitle,agent,model,title:this.title.value()}});
       if(overlay)closeOverlay(overlay);
     } catch(error) {
       this.error=String(error.message??error);cx.notify();
@@ -142,26 +176,88 @@ export default class AgentLauncher extends View {
       args.name=this.taskSessionTitle||sessionTitle('',manual,agent.name);
       if(this.newSpace)args.tab=args.name;
     }
+    const route=target.space?this.selector.managedCheckout(target.space):null;
+    const retained=route?.retained,checkout=retained?null:route;
+    // Reopening the same dialog after a transport failure retries the saved job, including its auto-title token.
+    const key=checkout?.allocate?JSON.stringify(['allocate-tab',target.machine,checkout.task,checkout.repo,args.name,value.argv??[]]):
+      checkout?JSON.stringify([target.machine,checkout.task,checkout.space,checkout.folder,checkout.leaseId,
+      ...(checkout.cwd?[checkout.cwd]:[]),args.name,value.argv??[]]):this.revealSession?
+      JSON.stringify(['native-tab',target.space.id,target.folder,args.name,value.argv??[]]):null;
+    let request;
+    if(key) {
+      const requests={...(shared(REQUESTS)??{})};
+      request=requests[key]??=`ui-tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+      setShared(REQUESTS,requests);
+    }
+    const origin=focused()?.pane;
+    const source=origin?{origin,collapsed:Boolean(shared("sidebar.collapsed"))}:{};
+    const queue=job=>setShared('task-spaces.launches',{...(shared('task-spaces.launches')??{}),[request]:{...source,space:target.space.id,...job}});
     let token=null;
     if(agent.key!=='terminal') {
       args.argv=value.argv;
       if(args.name&&supportsModel(agent)&&Array.from(args.name).length<=160&&!/[\x00-\x1f\x7f-\x9f]/.test(args.name))
         args.argv=[...args.argv.slice(0,2),'--herdr-title',args.name,...args.argv.slice(2)];
       if(!manual) {
-        token=`a${Date.now().toString(36)}_${Math.random().toString(36).slice(2,12)}`;
+        token=request??`a${Date.now().toString(36)}_${Math.random().toString(36).slice(2,12)}`;
         args.argv=['env',`HERDR_AUTO_TITLE_TOKEN=${token}`,...value.argv];
       }
     }
     const fail=(error,cx)=>{this.starting=false;this.error=String(error?.message??error);cx.notify();};
     const launch=cx=>{
+      let autoTitle;
       if(token) {
         const destination=this.newSpace?{newSpace:true,machine:target.machine,folder:args.folder}:{space:target.space.id};
         const intents={...(shared('session-hub.auto-titles')??{})};
-        intents[token]={token,...destination,tool:agent.key,createdAt:Date.now(),manual:false};
-        setShared('session-hub.auto-titles',intents);
+        autoTitle={token,...destination,tool:agent.key,createdAt:Date.now(),manual:false};
+        if(!this.revealSession||checkout){intents[token]=autoTitle;setShared('session-hub.auto-titles',intents);}
+      }
+      if(checkout) {
+        cx.spawn(async cx=>{
+          try {
+            let job;
+            if(checkout.allocate) {
+              const reply=await exec('herdr-task',['resolve-directory','--repo',checkout.repo],{on:target.machine,timeout:15000});
+              const repo=JSON.parse(reply.stdout);
+              if(reply.code!==0||repo.main!==true||repo.repo!==checkout.repo||!repo.folder?.startsWith('/'))
+                throw new Error(repo.error||'Could not verify the repository for this worktree.');
+              job=['new-worktree','--repo',repo.folder,'--stay'];
+            } else {
+              job=['open-worktree-tab','--folder',checkout.folder];
+              if(checkout.leaseId)job.push('--if-lease-id',checkout.leaseId);
+              if(checkout.cwd)job.push('--cwd',checkout.cwd);
+            }
+            job.push('--task',checkout.task,'--request-id',request);
+            if(args.name)job.push('--title',args.name);
+            if(args.argv)job.push('--argv-json',JSON.stringify(args.argv));
+            const result=await openCheckoutTab(job,target.machine,cx);
+            const native=id=>typeof id==='string'&&id&&!id.includes('/');
+            const matches=checkout.allocate
+              ? result.flat===true&&result.repo===checkout.repo&&result.folder?.startsWith('/')&&Boolean(result.pool_lease?.id)
+              : result.space===checkout.space&&result.folder===checkout.folder;
+            if(!matches||result.task!==checkout.task||!native(result.space)||!native(result.tab)||!native(result.terminal))
+              throw new Error('The checkout launch did not confirm the exact destination; reconcile before retrying.');
+            const prefix=target.machine?`${target.machine}/`:'',space=prefix+result.space,tab=prefix+result.tab;
+            if(autoTitle&&autoTitle.space!==space){
+              const intents={...(shared('session-hub.auto-titles')??{})};
+              if(intents[token]){intents[token]={...autoTitle,space};setShared('session-hub.auto-titles',intents);}
+            }
+            if(this.revealSession)queue({space,tab,terminal:prefix+result.terminal});
+            else setShared('task-spaces.open',{id:space,tab,...source});
+            const requests={...(shared(REQUESTS)??{})};delete requests[key];setShared(REQUESTS,requests);
+            if(props()?.overlay)closeOverlay(props().overlay);
+          }catch(error){fail(error,cx);}
+        });
+        return;
       }
       try {
-        run(this.newSpace?'space.new':'tab.new',args);
+        if(this.revealSession){
+          // tab.new has no result ID. Publish a unique native marker; only the service
+          // that has matched this exact tab and pane may restore its display title.
+          const marker='launch-'+request;
+          if(shared('task-spaces.launches')?.[request])throw new Error('Waiting for the original tab to appear.');
+          queue({marker,name:args.name??'',autoTitle,requestKey:key});
+          run('tab.new',{...args,name:marker});
+        } else run(this.newSpace?'space.new':'tab.new',args);
       } catch(error) {
         if(token){const intents={...(shared('session-hub.auto-titles')??{})};delete intents[token];setShared('session-hub.auto-titles',intents);}
         fail(error,cx);return;
@@ -169,7 +265,29 @@ export default class AgentLauncher extends View {
       if(props()?.overlay)closeOverlay(props().overlay);
     };
     this.starting=true;
-    if(!this.newSpace){launch(cx);return;}
+    if(retained) {
+      cx.spawn(async cx=>{
+        const problem='Could not verify the saved Git identity of the retained checkout.';
+        let cwd;
+        try {
+          const source=await readTextFile(`${appHome()}/mods/agent-launcher-refined/validate-directory.py`);
+          if(!source)throw new Error(problem);
+          const validation=['-c',source,'--retained',retained.folder,retained.repo,retained.gitdir,args.folder];
+          if(retained.task)validation.push(retained.task,retained.space);
+          const result=await exec('python3',validation,{on:target.machine,timeout:15000});
+          const proof=JSON.parse(result.stdout);
+          cwd=proof?.cwd;
+          if(result.code!==0||proof?.ok!==true||proof.folder!==retained.folder||proof.repo!==retained.repo||proof.gitdir!==retained.gitdir||
+              typeof cwd!=='string'||cwd.includes('\0')||cwd.split('/').includes('..')||!(cwd===retained.folder||cwd.startsWith(retained.folder+'/')))
+            throw new Error(problem);
+        } catch {fail(problem,cx);return;}
+        const error=this.selector.destinationError();
+        if(error){fail(error,cx);return;}
+        args.folder=cwd;launch(cx);
+      });
+      cx.notify();return;
+    }
+    if(!this.newSpace&&(checkout||!this.selector.pinned?.directoryDestination)){launch(cx);return;}
     cx.spawn(async cx=>{
       const host=target.machine??'Local';
       const unavailable=`Could not verify the directory on ${host}. Check the connection and Python 3, or open an existing Space.`;
@@ -238,7 +356,7 @@ export default class AgentLauncher extends View {
     const t=theme();
     const name=this.newSpace?'New Space':target.space?.name??'Space unavailable';
     const host=target.machine===null||(target.space&&target.machine===undefined)?'Local':target.machine==='ivm'?'IVM':target.machine||'Host unavailable';
-    const folder=target.folder||(target.space?'Home directory':'Choose a directory');
+    const folder=this.selector.freshCheckout?'New Treehouse worktree':target.folder||(target.space?'Home directory':'Choose a directory');
     return v_flex().id(this.newSpace?'launch-new-space':'launch-fixed-space').w_full().min_w(0).h(HEIGHT.rowTwo).flex_none().px(SPACE.row).justify_center()
       .rounded(RADIUS.control).bg(t.background).accessibility_label(`${name} · ${host} · ${folder}`)
       .child(h_flex().min_w(0).gap(SPACE.row).items_center()
@@ -246,13 +364,38 @@ export default class AgentLauncher extends View {
         .child(div().text_size(TYPE.meta).text_color(t.muted).child(host)))
       .child(div().min_w(0).truncate().text_size(TYPE.meta).text_color(t.muted).tooltip(folder).child(folder));
   }
+  conflictView(target,t) {
+    const actions=this.conflictActions(target);
+    const index=Math.min(this.conflictIndex??0,actions.length-1);
+    const close=()=>closeOverlay(props()?.overlay);
+    return v_flex().id('launch-checkout-conflict').w_full().p(SPACE.card).gap(SPACE.row).bg(t.popover)
+      .text_color(t.foreground).track_focus(this.handle)
+      .on_key_down((event,cx)=>{
+        if(event.is_held)return;
+        if(event.key==='escape'){cx.stop_propagation();close();return;}
+        if(!actions.length)return;
+        if(event.key==='up'||event.key==='down'){
+          cx.stop_propagation();
+          this.conflictIndex=(index+(event.key==='down'?1:actions.length-1))%actions.length;cx.notify();
+        } else if(event.key==='enter'){
+          cx.stop_propagation();this.chooseConflict(actions[index].id,cx);
+        }
+      })
+      .child(dialogHeader('Worktree already assigned',close,cx=>this.changeDestination(cx)))
+      .child(div().text_size(TYPE.body).whitespace_normal().child(`This worktree belongs to ${target.conflict.ownerName}.`))
+      .children(actions.map((action,i)=>MenuRow({id:`checkout-conflict-${action.id}`,icon:dialogIcon(action.id==='owner'?'terminal':'chevron-right'),
+        name:action.label,selected:index===i,onChoose:cx=>this.chooseConflict(action.id,cx)})))
+      .when(!actions.length,el=>el.child(div().text_size(TYPE.meta).text_color(t.muted)
+        .child('Choose another directory or reopen the owner Space.')));
+  }
   render() {
     const t=theme(),target=this.spaceValue(),models=this.page==='models',title=this.page==='title';
+    if(target.conflict)return this.conflictView(target,t);
     const rows=models?this.modelChoices():this.agentChoices(),selected=models?this.currentModel():this.currentAgent();
     const viewport=Math.max(HEIGHT.control,Math.min(rows.length,8)*HEIGHT.control);
     const blocking=this.error||target.error;
     const actionError=target.error||(!title&&!selected?'No matching choice.':'');
-    const showFixedDestination=this.newSpace;
+    const showFixedDestination=this.newSpace||Boolean(this.selector.freshCheckout||this.selector.pinned?.redirected||this.selector.pinned?.checkout?.leaseId);
     const showPicker=!this.fixedSpace&&!this.newSpace&&!title;
     const showSearch=!title&&(models||!this.fixedSpace);
     const agent=this.selector.agents.find(a=>a.key===this.selector.agentId),space=target.space;
@@ -287,7 +430,7 @@ export default class AgentLauncher extends View {
       .when(this.showCustom,el=>el.child(dialogInput(this.selector.custom,'launch-custom-model',{label:'Custom model',focused:this.inputFocus==='custom',invalid:Boolean(this.selector.model&&!validModel(this.selector.model))})))
       .when(Boolean(blocking),el=>el.child(div().flex_none().text_size(TYPE.meta).text_color(t.ansi1).whitespace_normal().child(blocking)))
       .child(h_flex().id('launch-footer').h(HEIGHT.header).flex_none().gap(SPACE.row).items_center()
-        .when(Boolean(this.returnContext),el=>el.child(button('launch-change-destination','Change destination',cx=>this.changeDestination(cx),
+        .when(!this.newSpace&&Boolean(space),el=>el.child(button('launch-change-destination','Change directory…',cx=>this.changeDestination(cx),
           {variant:'ghost',height:HEIGHT.header,disabled:this.starting,reason:'Starting session…'})))
         .child(div().flex_1())
         .child(button('launch-cancel','Cancel',()=>closeOverlay(props().overlay),{variant:'ghost',height:HEIGHT.header}))

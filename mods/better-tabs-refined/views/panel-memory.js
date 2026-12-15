@@ -1,5 +1,5 @@
 // Which panel each space had open, restored when you return to the space.
-import { spaces, run, layout } from "herdr";
+import { shared, setShared, spaces, run, layout } from "herdr";
 import { find } from "../actions/engine.js";
 
 export const panelMemoryMethods = {
@@ -7,7 +7,7 @@ export const panelMemoryMethods = {
 
   syncPanel() {
     const memory = this.config().rememberPanels;
-    if (!memory) return;
+    if (!memory || shared('refined.zen')) return;
     const space = spaces().find((s) => s.active);
     const root = layout();
     const panel = find(root, memory.container);
@@ -15,6 +15,16 @@ export const panelMemoryMethods = {
     if (!space || !panel || !body) return;
     const key = JSON.stringify([memory.container, memory.stack, space.id]);
     const now = panel.hidden ? null : body.active;
+    const changes = shared("refined.panelChoices");
+    if (changes && Object.keys(changes).length) {
+      for (const [id,value] of Object.entries(changes)) {
+        const changedKey=JSON.stringify([memory.container,memory.stack,id]);
+        this.panels[changedKey]=value;
+        if(changedKey===key)this.pending={want:value,until:Date.now()+1000};
+      }
+      localStorage.setItem("panels",JSON.stringify(this.panels));
+      setShared("refined.panelChoices",null);
+    }
     if (key !== this.spaceKey) {
       const first = this.spaceKey === undefined;
       this.spaceKey = key;

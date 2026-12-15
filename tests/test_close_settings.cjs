@@ -41,6 +41,7 @@ function harness(given, responses = [], sharedData = {}, spaceList = []) {
   const cx = {
     focus_handle: () => ({ focus() {} }),
     notify() {},
+    timer: { after: (_delay, callback) => queueMicrotask(callback) },
     spawn(callback) {
       pending.push(Promise.resolve().then(() => {
         if (!disposed) return callback(cx);
@@ -97,14 +98,52 @@ test('confirmed pool return hands off before the dialog closes and runs in its o
   assert.ok(window.at.x > 600 && window.at.y > 600);
   const progress = harness({ ...window.props, overlay: 'progress' }, [
     { code: 0, stdout: '{}' },
+    { code: 0, stdout: '{"working":true}' },
+    Error('host disconnected'),
     { code: 0, stdout: '{"action":"return","branch":"work-idle"}' },
   ], {}, visible);
   const worker = progress.create('WorktreeClose');
   worker.init({}, progress.cx);
   assert.ok(find(worker.render(), 'spinner'));
   await progress.settle();
-  assert.deepEqual(progress.calls.map(([type, command, args]) => type === 'exec' ? args[0] : type),
-    ['prepare-close-worktree', 'run', 'finish-close-worktree', 'notice', 'close']);
+  const operation = ([type, , args]) => type === 'exec' ? JSON.parse(args[2])[0] : type;
+  assert.deepEqual(progress.calls.map(operation),
+    ['prepare-close-worktree', 'run', 'finish-close-worktree', 'finish-close-worktree', 'finish-close-worktree', 'notice', 'close']);
+  const polls = progress.calls.filter(call => operation(call) === 'finish-close-worktree').map(call => call[2]);
+  assert.equal(polls[0].at(-1), '--retry');
+  assert.deepEqual(polls[1], polls[2]);
+  assert.equal(polls[0][2], polls[1][2]);
+});
+
+test('a Treehouse lease uses native Space close even with a legacy policy enabled', () => {
+  const given = { space: 'ivm/child', machine: 'ivm', repo: '/repo/.git', folder: '/repo/work', overlay: 'confirm' };
+  const claim = { space: 'child', main: false, repo: given.repo, pool_lease: { id: 'lease', holder: 'holder' } };
+  const h = harness(given, [], {
+    'task-spaces.hosts': { ivm: { checkouts: { [given.folder]: claim } } },
+    [policyKey]: { [JSON.stringify(['ivm', given.repo])]: { enabled: true } },
+  }, [{ id: given.space, machine: 'ivm', tabs: [] }]);
+  const view = h.create('WorktreeClose');
+  view.init({}, h.cx);
+  assert.deepEqual(h.calls.map(([type, name, args]) => [type, name, args?.id]),
+    [['close', 'confirm', undefined], ['run', 'space.close', given.space]]);
+  assert.equal(h.calls[1][2].confirmed, undefined);
+  assert.equal(find(view.render(), 'pick-return'), undefined);
+  assert.equal(find(view.render(), 'pick-delete'), undefined);
+});
+
+test('a queued legacy close cannot prepare a destructive action for a managed claim', async () => {
+  const space = { id: 'child', tabs: [] };
+  const h = harness({ mode: 'progress', space: space.id, folder: '/repo/work', choice: 'delete',
+    request: 'prev', overlay: 'progress' }, [], {
+    'task-spaces.hosts': { local: { checkouts: {
+      '/repo/work': { space: space.id, pool_lease: { id: 'lease', holder: 'holder' } },
+    } } },
+  }, [space]);
+  const view = h.create('WorktreeClose');
+  view.init({}, h.cx);
+  await h.settle();
+  assert.deepEqual(h.calls.map(([type, name]) => [type, name]), [['close', 'progress'], ['run', 'space.close']]);
+  assert.equal(h.calls[1][2].confirmed, undefined);
 });
 
 test('progress refuses to close a Space whose tabs changed during preflight', async () => {
@@ -117,8 +156,8 @@ test('progress refuses to close a Space whose tabs changed during preflight', as
   worker.init({}, h.cx);
   space.tabs.push({ id: 'new-tab' });
   await h.settle();
-  assert.deepEqual(h.calls.map(([type, , args]) => type === 'exec' ? args[0] : type),
-    ['prepare-close-worktree', 'cancel-close-worktree']);
+  assert.deepEqual(h.calls.map(([type, , args]) => type === 'exec' && args[0] === 'worktree-job'
+    ? JSON.parse(args[2])[0] : args[0]), ['prepare-close-worktree', 'cancel-close-worktree']);
   assert.match(content(worker.render()), /The tabs changed/);
   assert.equal(find(worker.render(), 'retry'), undefined);
 });

@@ -33,6 +33,7 @@ type Automation struct {
 	Repo           string           `json:"repo"`
 	Workspace      config.Workspace `json:"workspace"`
 	WorkspaceID    string           `json:"workspace_id,omitempty"`
+	WorkspaceName  string           `json:"workspace_name,omitempty"`
 	Agent          string           `json:"agent,omitempty"`
 	Model          string           `json:"model,omitempty"`
 	Template       string           `json:"template,omitempty"`
@@ -84,7 +85,7 @@ func List() (Listing, error) {
 	now := time.Now()
 	for _, a := range cfg.Automations {
 		entry := Automation{
-			Name: a.Name, Cron: a.Cron, Manual: a.Manual, Machine: a.Machine, Repo: a.Repo, Workspace: a.Workspace, WorkspaceID: a.WorkspaceID,
+			Name: a.Name, Cron: a.Cron, Manual: a.Manual, Machine: a.Machine, Repo: a.Repo, Workspace: a.Workspace, WorkspaceID: a.WorkspaceID, WorkspaceName: a.WorkspaceName,
 			Agent: a.Agent, Model: a.Model, Template: a.Template, Prompt: a.Prompt, Workflow: a.Workflow,
 			MCPConfig: a.MCPConfig, AgentArgs: a.AgentArgs, TimeoutMinutes: a.TimeoutMinutes,
 			CatchUpMinutes: a.CatchUpMinutes, Disabled: a.Disabled, Line: a.Line,

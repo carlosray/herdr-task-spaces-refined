@@ -1,6 +1,6 @@
 import { View, div, svg, image } from 'gpui-kit';
 import { h_flex, v_flex, InputState, Scrollbar } from 'gpui-base';
-import { theme, appHome, readTextFile, writeTextFile, knownAgents, machines, shared, setShared, checking, props, closeOverlay } from 'herdr';
+import { pickFiles, exec, theme, appHome, readTextFile, writeTextFile, knownAgents, machines, shared, setShared, checking, props, closeOverlay } from 'herdr';
 import { button, dialogIconButton, dialogInput, trackInputFocus } from './ui.js';
 import { TYPE, HEIGHT, RADIUS, SPACE, ICON_SIZE, cardHeader, controlState } from './ui-kit.js';
 import { catalog, editAgent, iconsFor, newAgentKey, parseCommand, parseConfig, programIcons, quoteCommand, ICONS_KEY } from './model.js';
@@ -48,7 +48,19 @@ export default class AgentSettings extends View {
     });
   }
 
+  leave(cx, action) {
+    const f=this.form, row=this.agent;
+    if (this.busy) return;
+    if (f && (f.name.value()!==row.name || f.command.value()!==quoteCommand(row.run) ||
+        f.choice!==row.choice || f.disabled!==row.disabled || f.customIcon)) {
+      this.discard=action;cx.notify();return;
+    }
+    action();
+  }
+
   select(row,cx) {
+    this.discard=null;
+    this.iconsOpen=false;
     this.agent=row; this.error=null; this.removeConfirm=false;
     if(!row){this.form=null;cx.notify();return;}
     const name=InputState.new({value:row.name,placeholder:'Agent name'});
@@ -99,15 +111,14 @@ export default class AgentSettings extends View {
     if(!name) { this.error='Enter an agent name.';cx.notify();return; }
     try {
       const run=parseCommand(f.command.value());
-      const change={name,choice:f.choice,disabled:f.disabled};
+      const change={name,choice:f.choice,disabled:f.disabled,customIcon:f.customIcon};
       if(quoteCommand(run)!==quoteCommand(this.agent.run)||!this.agent.key)change.run=run;
       this.save(change,cx);
     } catch(e) { this.error=String(e.message??e);cx.notify(); }
   }
 
   chooseList(removed,cx) {
-    this.showRemoved=removed;
-    this.select(this.rows.find(row=>row.removed===removed),cx);
+    this.leave(cx,()=>{this.showRemoved=removed;this.select(this.rows.find(row=>row.removed===removed),cx);});
   }
 
   field(label,id,state) {
@@ -146,25 +157,54 @@ export default class AgentSettings extends View {
     const entry=h_flex().id('agent-row-'+row.key).h(HEIGHT.row).flex_none().px(SPACE.row).gap(SPACE.icon)
       .items_center().rounded(RADIUS.control).text_color(t.foreground)
       .role('list_box_option').aria_selected(current)
-      .when(!this.busy,el=>el.cursor_pointer().on_click((_e,cx)=>{if(!this.busy)this.select(row,cx);}))
+      .when(!this.busy,el=>el.cursor_pointer().on_click((_e,cx)=>{if(!current)this.leave(cx,()=>this.select(row,cx));}))
       .child(icon(style,t))
       .child(div().flex_1().min_w(0).truncate().text_size(TYPE.body).child(row.name))
       .child(div().flex_none().text_size(TYPE.meta).text_color(t.muted).child(row.disabled?'Off':this.availability(row)));
     return controlState(entry,t,{selected:current,disabled:this.busy});
   }
 
+  importIcon(cx) {
+    const form=this.form;
+    cx.spawn(async cx=>{
+      try {
+        const [file]=await pickFiles({prompt:"Choose a PNG or SVG icon"}) ?? [];
+        if(!file || this.form!==form)return;
+        const result=await exec("python3",["-B",appHome()+"/mods/agent-settings-refined/import-icon.py",appHome(),file]);
+        if(result.code)throw Error(result.stderr.trim() || "Could not import this image.");
+        if(this.form!==form)return;
+        form.customIcon=result.stdout.trim();
+        form.choice="custom";this.iconsOpen=false;this.error=null;
+      } catch(error) { this.error=String(error.message??error); }
+      cx.notify();
+    });
+  }
+
   iconPickers(t,row) {
-    return v_flex().gap(SPACE.icon)
-      .child(div().text_size(TYPE.meta).text_color(t.muted).child('Icon'))
-      .child(h_flex().flex_wrap().gap(SPACE.small).children(iconsFor(row).map(choice=>{
-        const selected=this.form.choice===choice.id;
-        const entry=h_flex().id('agent-icon-'+choice.id).h(HEIGHT.header).px(SPACE.row).gap(SPACE.icon)
-          .items_center().rounded(RADIUS.control).border_1().border_color(t.input)
-          .cursor_pointer().role('menu_item_radio').aria_selected(selected)
-          .on_click((_e,cx)=>{this.form.choice=choice.id;cx.notify();})
-          .child(icon(choice,t)).child(div().text_size(TYPE.control).child(choice.label));
-        return controlState(entry,t,{selected});
-      })));
+    const choices=iconsFor({...row,customIcon:this.form.customIcon??row.customIcon});
+    const selected=choices.find(c=>c.id===this.form.choice);
+    const option=(choice,trigger=false)=>{
+      const active=!trigger && this.form.choice===choice.id;
+      const choose=cx=>{
+        if(!trigger)this.form.choice=choice.id;
+        this.iconsOpen=trigger && !this.iconsOpen;cx.notify();
+      };
+      return controlState(h_flex().id(trigger?"icon-choice":"agent-icon-"+choice.id)
+        .h(HEIGHT.header).flex_none().px(SPACE.row).gap(SPACE.row).items_center()
+        .rounded(RADIUS.control).cursor_pointer().accessibility_label(choice.label)
+        .tab_index(0).focus(s=>s.bg(t.selected)).on_click((_e,cx)=>choose(cx))
+        .on_key_down((e,cx)=>{if(!e.is_held && ["enter","space"].includes(e.key)){cx.stop_propagation();choose(cx);}})
+        .child(icon(choice,t)).child(div().flex_1().child(choice.label))
+        .when(trigger,el=>el.bg(t.raised).child(svg("mods/better-config-refined/icons/chevron-down.svg").size(14)))
+        .when(active,el=>el.child(svg("mods/better-config-refined/icons/check.svg").size(14).text_color(t.accent))),
+        t,{selected:active});
+    };
+    return v_flex().gap(SPACE.small)
+      .child(div().text_size(TYPE.meta).text_color(t.muted).child("Icon"))
+      .child(option(selected??choices[0],true))
+      .when(this.iconsOpen,el=>el.child(v_flex().id("icon-options").max_h(168).overflow_y_scrollbar()
+        .children(choices.map(c=>option(c)))))
+      .child(h_flex().child(button("add-icon","Choose image…",cx=>this.importIcon(cx),{variant:"ghost",disabled:this.busy})));
   }
 
   message(text,color) {
@@ -180,7 +220,7 @@ export default class AgentSettings extends View {
       .when(Boolean(this.error),el=>el.child(this.message(this.error,t.ansi1)))
       .child(h_flex().justify_end().child(button('restore-agent','Restore agent',cx=>this.save({removed:false},cx),{variant:'primary',height:HEIGHT.header,disabled:this.busy})));
     const status=row.key?this.availability(row):'';
-    const currentIcon=iconsFor(row).find(choice=>choice.id===f.choice);
+    const currentIcon=iconsFor({...row,customIcon:f.customIcon??row.customIcon}).find(choice=>choice.id===f.choice);
     return v_flex().gap(SPACE.card).p(SPACE.card)
       .child(h_flex().gap(SPACE.row).items_center()
         .child(div().size(HEIGHT.rowTwo).flex_none().flex().items_center().justify_center().rounded(RADIUS.surface).border_1().border_color(t.border).bg(t.raised).child(icon(currentIcon,t,ICON_SIZE.program)))
@@ -204,17 +244,21 @@ export default class AgentSettings extends View {
 
   render() {
     const t=theme();
-    const close=()=>closeOverlay(props()?.overlay);
+    const close=cx=>this.leave(cx,()=>closeOverlay(props()?.overlay));
     const message=this.error?(this.form?null:this.error):this.notice||this.catalogError;
     return v_flex().id('agent-settings').size_full().min_h(0).bg(t.popover).text_color(t.foreground).text_size(TYPE.body)
       .track_focus(this.handle).key_context('agent-settings').on_key_down((e,cx)=>{
-        if(e.key==='escape'&&!this.busy){cx.stop_propagation();close();}
+        if(e.key==='escape'&&!this.busy){cx.stop_propagation();if(this.iconsOpen){this.iconsOpen=false;cx.notify();}else if(this.discard){this.discard=null;cx.notify();}else close(cx);}
       })
       .child(cardHeader(t)
         .child(div().flex_1().text_size(TYPE.title).font_semibold().child('Agents'))
-        .child(button('reload-agents','Reload',cx=>{this.error=null;this.notice=null;this.load(cx);},{variant:'ghost',disabled:this.busy||this.loading}))
-        .child(button('add-agent','Add agent',cx=>this.add(cx),{variant:'secondary',disabled:!this.ready||this.busy}))
+        .child(button('reload-agents','Reload',cx=>this.leave(cx,()=>{this.error=null;this.notice=null;this.load(cx);}),{variant:'ghost',disabled:this.busy||this.loading}))
+        .child(button('add-agent','Add agent',cx=>this.leave(cx,()=>this.add(cx)),{variant:'secondary',disabled:!this.ready||this.busy}))
         .child(dialogIconButton(t,'close-agent-settings','Close agent settings','close',close,this.busy)))
+      .when(Boolean(this.discard),el=>el.child(cardHeader(t)
+        .child(div().flex_1().child("Discard unsaved changes?"))
+        .child(button("stay","Keep editing",cx=>{this.discard=null;cx.notify();},{variant:"ghost"}))
+        .child(button("discard","Discard",cx=>{const action=this.discard;this.discard=null;action();cx.notify();},{variant:"danger"}))))
       .child(h_flex().flex_1().min_h(0).child(this.list(t))
         .child(v_flex().relative().flex_1().min_w(0).h_full().min_h(0)
           .child(v_flex().id('agent-settings-detail').absolute().inset_0().overflow_y_scroll().child(this.editor(t)))

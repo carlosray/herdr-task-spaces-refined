@@ -2,5 +2,8 @@
   "$schema": "./mod.schema.json",
   "version": "3.3.0",
   "place": "none",
-  "title": "Better Sidebar"
+  "title": "Spaces",
+  "settings": {
+    "pull_request_status": false
+  }
 }

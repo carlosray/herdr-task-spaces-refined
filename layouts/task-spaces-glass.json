@@ -1,0 +1,511 @@
+{
+  "id": "root",
+  "cloned_from": {
+    "name": "estro",
+    "version": "0.1.16"
+  },
+  "toast": "better-sidebar-refined",
+  "type": "row",
+  "options": {
+    "pane_gaps": {
+      "kind": "choice",
+      "label": "Pane gaps",
+      "description": "Space between split panes.",
+      "default": "4",
+      "choices": [
+        {
+          "value": "off",
+          "label": "Off"
+        },
+        {
+          "value": "4",
+          "label": "4"
+        },
+        {
+          "value": "8",
+          "label": "8"
+        },
+        {
+          "value": "12",
+          "label": "12"
+        }
+      ],
+      "set": {
+        "off": {
+          "main": {
+            "content": {
+              "pane": {
+                "gap": 0
+              }
+            }
+          },
+          "workspace-split": {
+            "content": {
+              "pane": {
+                "gap": 0
+              }
+            }
+          }
+        },
+        "4": {
+          "main": {
+            "content": {
+              "pane": {
+                "gap": 4
+              }
+            }
+          },
+          "workspace-split": {
+            "content": {
+              "pane": {
+                "gap": 4
+              }
+            }
+          }
+        },
+        "12": {
+          "main": {
+            "content": {
+              "pane": {
+                "gap": 12
+              }
+            }
+          },
+          "workspace-split": {
+            "content": {
+              "pane": {
+                "gap": 12
+              }
+            }
+          }
+        },
+        "8": {
+          "main": {
+            "content": {
+              "pane": {
+                "gap": 8
+              }
+            }
+          },
+          "workspace-split": {
+            "content": {
+              "pane": {
+                "gap": 8
+              }
+            }
+          }
+        }
+      }
+    },
+    "sidebar_button": {
+      "kind": "choice",
+      "label": "Sidebar button",
+      "description": "What clicking the sidebar button does.",
+      "default": "rail",
+      "choices": [
+        {
+          "value": "rail",
+          "label": "Fold to rail"
+        },
+        {
+          "value": "hide",
+          "label": "Hide"
+        }
+      ]
+    }
+  },
+  "children": [
+    {
+      "id": "sidebar",
+      "type": "column",
+      "children": [
+        {
+          "id": "sidebar-lists",
+          "type": "block",
+          "content": {
+            "mod": "better-sidebar-refined",
+            "props": {
+              "view": "lists",
+              "minimalChrome": true,
+              "refinedChrome": true
+            }
+          },
+          "min": 90
+        },
+        {
+          "id": "sidebar-footer",
+          "type": "block",
+          "content": {
+            "mod": "better-sidebar-refined",
+            "props": {
+              "view": "footer",
+              "refinedChrome": true
+            }
+          },
+          "size": {
+            "px": 34
+          },
+          "background": "#00000000"
+        }
+      ],
+      "size": {
+        "px": 342
+      },
+      "min": 44,
+      "max": 560,
+      "background": "#00000000",
+      "resizable": false
+    },
+    {
+      "id": "work",
+      "type": "column",
+      "children": [
+        {
+          "id": "tabs-row",
+          "type": "row",
+          "children": [
+            {
+              "id": "tabs",
+              "type": "block",
+              "content": {
+                "mod": "better-tabs-refined",
+                "props": {
+                  "rememberPanels": {
+                    "container": "panel",
+                    "stack": "panel-body"
+                  },
+                  "buttons": [
+                    {
+                      "id": "merge-requests",
+                      "label": "MRs",
+                      "tooltip": "Merge and pull requests",
+                      "icon": "mods/better-sidebar-refined/icons/pull-request.svg",
+                      "group": "panels",
+                      "action": {
+                        "type": "panel",
+                        "container": "panel",
+                        "stack": "panel-body",
+                        "target": "merge-requests"
+                      }
+                    },
+                    {
+                      "id": "automations",
+                      "label": "Automations",
+                      "icon": "mods/automations-refined/automations.svg",
+                      "group": "panels",
+                      "action": {
+                        "type": "panel",
+                        "container": "panel",
+                        "stack": "panel-body",
+                        "target": "automations"
+                      }
+                    }
+                  ],
+                  "mode": "workspace-tabs",
+                  "refinedChrome": true
+                }
+              },
+              "size": {
+                "weight": 1
+              },
+              "window_drag": true
+            },
+            {
+              "id": "status",
+              "type": "block",
+              "content": {
+                "mod": "better-sidebar-refined",
+                "props": {
+                  "view": "workspace-status"
+                }
+              },
+              "size": {
+                "px": 1
+              },
+              "resizable": false
+            },
+            {
+              "id": "session-hub-service",
+              "type": "block",
+              "content": {
+                "mod": "session-hub-refined",
+                "props": {
+                  "view": "service"
+                }
+              },
+              "size": {
+                "px": 1
+              },
+              "resizable": false
+            },
+            {
+              "id": "task-spaces-service",
+              "type": "block",
+              "content": {
+                "mod": "task-spaces-refined",
+                "props": {
+                  "view": "service"
+                }
+              },
+              "size": {
+                "px": 1
+              },
+              "resizable": false
+            },
+            {
+              "id": "merge-requests-service",
+              "type": "block",
+              "content": {
+                "mod": "better-sidebar-refined",
+                "props": {
+                  "view": "merge-requests-service"
+                }
+              },
+              "size": {
+                "px": 1
+              },
+              "resizable": false
+            },
+            {
+              "id": "panel-toggle",
+              "type": "block",
+              "content": {
+                "mod": "better-sidebar-refined",
+                "props": {
+                  "view": "panel-toggle",
+                  "keyOnly": true
+                }
+              },
+              "size": {
+                "px": 1
+              },
+              "resizable": false
+            }
+          ],
+          "size": {
+            "px": 52
+          },
+          "resizable": false
+        },
+        {
+          "id": "work-body",
+          "type": "row",
+          "children": [
+            {
+              "id": "workspace-content",
+              "type": "stack",
+              "children": [
+                {
+                  "id": "main",
+                  "type": "block",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "background": "background",
+                      "border": {
+                        "width": 0,
+                        "color": "border"
+                      },
+                      "focus": {
+                        "width": 0,
+                        "color": "accent"
+                      },
+                      "radius": 0,
+                      "gap": 4,
+                      "lone": true
+                    }
+                  }
+                },
+                {
+                  "id": "archive-details",
+                  "type": "block",
+                  "content": {
+                    "mod": "session-hub-refined",
+                    "props": {
+                      "view": "archive-details"
+                    }
+                  }
+                },
+                {
+                  "id": "workspace-empty",
+                  "type": "block",
+                  "content": {
+                    "mod": "better-tabs-refined",
+                    "props": {
+                      "mode": "empty-workspace"
+                    }
+                  }
+                },
+                {
+                  "id": "workspace-split",
+                  "type": "block",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "header": {
+                        "content": {
+                          "mod": "linked-pane-refined"
+                        },
+                        "reveal": "always",
+                        "height": 32,
+                        "position": "top"
+                      },
+                      "background": "background",
+                      "border": {
+                        "width": 0,
+                        "color": "border"
+                      },
+                      "focus": {
+                        "width": 0,
+                        "color": "accent"
+                      },
+                      "radius": 0,
+                      "gap": 4,
+                      "lone": true
+                    }
+                  }
+                }
+              ],
+              "active": "main"
+            }
+          ],
+          "padding": 0,
+          "gap": 0
+        }
+      ],
+      "resizable": false,
+      "background": "background"
+    },
+    {
+      "id": "panel",
+      "type": "column",
+      "children": [
+        {
+          "id": "panel-toolbar",
+          "type": "block",
+          "content": {
+            "mod": "better-tabs-refined",
+            "props": {
+              "rememberPanels": false,
+              "buttons": [
+                {
+                  "id": "merge-requests",
+                  "label": "MRs",
+                  "tooltip": "Merge and pull requests",
+                  "icon": "mods/better-sidebar-refined/icons/pull-request.svg",
+                  "group": "panels",
+                  "action": {
+                    "type": "panel",
+                    "container": "panel",
+                    "stack": "panel-body",
+                    "target": "merge-requests"
+                  }
+                },
+                {
+                  "id": "automations",
+                  "label": "Automations",
+                  "icon": "mods/automations-refined/automations.svg",
+                  "group": "panels",
+                  "action": {
+                    "type": "panel",
+                    "container": "panel",
+                    "stack": "panel-body",
+                    "target": "automations"
+                  }
+                }
+              ],
+              "mode": "panel-toolbar",
+              "refinedChrome": true
+            }
+          },
+          "size": {
+            "px": 52
+          },
+          "resizable": false
+        },
+        {
+          "id": "panel-inset",
+          "type": "row",
+          "resizable": false,
+          "children": [
+            {
+              "id": "panel-body",
+              "type": "stack",
+              "children": [
+                {
+                  "id": "merge-requests",
+                  "type": "block",
+                  "content": {
+                    "mod": "better-sidebar-refined",
+                    "props": {
+                      "view": "merge-requests"
+                    }
+                  }
+                },
+                {
+                  "id": "automations",
+                  "type": "block",
+                  "content": {
+                    "mod": "automations-refined"
+                  }
+                }
+              ],
+              "active": "automations",
+              "padding": 0
+            }
+          ]
+        },
+        {
+          "id": "panel-footer",
+          "type": "block",
+          "content": {
+            "mod": "better-tabs-refined",
+            "props": {
+              "mode": "panel-footer"
+            }
+          },
+          "size": {
+            "px": 34
+          },
+          "resizable": false,
+          "background": "#00000000"
+        }
+      ],
+      "size": {
+        "px": 337
+      },
+      "min": 296,
+      "max": 900,
+      "hidden": true,
+      "background": "#00000000"
+    }
+  ],
+  "background": "#00000000",
+  "terminal_padding": [
+    22,
+    16
+  ],
+  "divider": {
+    "width": 0,
+    "hover": "accent",
+    "active": "accent",
+    "color": "#00000000"
+  },
+  "titlebar": "none",
+  "traffic_lights": [
+    18,
+    19
+  ],
+  "theme": {
+    "light": "paper",
+    "dark": "atom-one-dark"
+  },
+  "preview": "layouts/task-spaces-glass.png",
+  "title": "Task Spaces · Glass",
+  "padding": 10,
+  "gap": 10,
+  "window_blur": true,
+  "colors": {
+    "canvas": "#00000000"
+  }
+}

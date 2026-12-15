@@ -27,6 +27,7 @@ export function iconsFor(agent) {
   const standard = agent.key === 'codex' ? 'OpenAI' :
     ['claude','nclaude'].includes(agent.key) ? 'Claude starburst' : 'Monochrome';
   return [
+    ...(agent.customIcon ? [{id:'custom',label:'Custom image',icon:agent.customIcon,tint:false,tile:null,color:null}] : []),
     {id:'mono', label:standard, ...glyph(name)},
     ...[['near-gray','Near gray'],['muted-color','Muted color']].map(([id,label])=>({
       id, label, icon:ROOT+name+'-'+id+'.svg', tint:false, tile:'#292b30', color:null,
@@ -54,7 +55,7 @@ export function catalog(config, local, remote = []) {
     return {
       key, name: override.name??program.name??saved.name??key,
       run: override.run??program.run??saved.run??[],
-      original: saved.original??iconOf(program),
+      customIcon:saved.customIcon, original: saved.original??iconOf(program),
       choice: saved.choice??'original', disabled: Boolean(saved.disabled), removed: Boolean(saved.removed),
       custom: Boolean(saved.custom), local: localKeys.has(key), remote: remoteKeys.has(key),
     };
@@ -116,7 +117,11 @@ export function editAgent(config, row, change) {
     }
   }
   if (change.choice !== undefined) {
-    const choice = iconsFor(row).find(icon=>icon.id===change.choice);
+    if (change.customIcon) {
+      if (!/^icons\/custom-[0-9a-f]{64}\.(png|svg)$/.test(change.customIcon)) throw Error('Invalid icon path.');
+      next.customIcon=change.customIcon;
+    }
+    const choice = iconsFor({...row,customIcon:next.customIcon??row.customIcon}).find(icon=>icon.id===change.choice);
     if (!choice) throw Error('Unknown icon.');
     for (const field of iconFields) {
       if (choice[field] === null || choice[field] === undefined) delete program[field];
@@ -131,7 +136,7 @@ export function seedDefaults(config, native) {
   let next = config;
   for (const row of catalog(config,native)) {
     if (knownGlyphs.has(row.key) && !Object.hasOwn(config[SETTINGS_KEY]?.entries??{},row.key))
-      next=editAgent(next,row,{choice:'mono'});
+      next=editAgent(next,row,{choice:['claude','nclaude'].includes(row.key)?'muted-color':row.key==='kimi'?'original':'mono'});
   }
   return next;
 }

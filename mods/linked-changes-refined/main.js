@@ -35,7 +35,14 @@ export default class Changes extends View {
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     if(checking())return;
     this.refresh(cx);
-    cx.timer.every(10000, (cx) => this.refresh(cx));
+    let nextPoll = Date.now() + 10000;
+    cx.timer.every(250, cx => {
+      // Follow pane focus outside render; keep same-checkout Git polling at 10s.
+      const now = Date.now();
+      if (now < nextPoll && this.placeKey() === this.context) return;
+      if (now >= nextPoll) nextPoll = now + 10000;
+      this.refresh(cx);
+    });
   }
 
   place(){return this.fileOnly?{cwd:this.given.root,on:this.given.on??null}:location();}
@@ -66,6 +73,7 @@ export default class Changes extends View {
     if (context !== this.context) {
       this.context = context; this.root = null; this.files = []; this.open = null;
       this.setLines([]); this.message = ""; this.input.set_value(""); this.error = null; this.note = null; this.watched = null; this.closed = false; this.limited = false;
+      cx.notify();
     }
     if (!cwd) return;
     this.loading = true;
@@ -197,7 +205,6 @@ export default class Changes extends View {
   }
 
   render(cx) {
-    if (this.placeKey() !== this.context) this.refresh(cx);
     const t = theme(), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const commitReason = this.busy ? "Commit in progress." : this.loading ? "Loading changes…"
       : !this.root || this.context !== this.placeKey() ? "Open a Git checkout to commit changes."

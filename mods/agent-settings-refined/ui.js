@@ -81,3 +81,7 @@ export function dialogHeader(title,close,back) {
     .child(div().flex_1().min_w(0).truncate().text_size(TYPE.control).font_semibold().child(title))
     .child(dialogIconButton(t,'dialog-close','Close dialog','close',close));
 }
+
+export function loadingSpinner(t) {
+  return dialogIcon('spinner',ICON_SIZE.mini).text_color(t.working).spin(900);
+}

@@ -2,6 +2,7 @@
 // the source keeps its slot, a copy follows the pointer, and a line shows where it
 // would land. Nothing moves until release.
 import { spaces, run, shared, setShared, closeOverlay, props } from "herdr";
+import { syncTabDrop, syncTabOrder } from "./tab-sync.js";
 import { duration } from "../settings.js";
 import { hideToolbarAction, tabMoveIndex } from "../actions/toolbar.js";
 
@@ -69,9 +70,12 @@ export const dragMethods = {
     if (space?.id === drag.space) {
       if (drag.active && drag.target) {
         const index = tabMoveIndex(space.tabs ?? [], drag.id, drag.target.id, drag.target.after);
-        if (index !== null) run("tab.move", { id: drag.id, index });
+        if (index !== null) {
+          if (syncTabDrop(space, drag)) syncTabOrder(this);
+          else run("tab.move", { id: drag.id, index });
+        }
         this.ignoreClickUntil = Date.now() + 300;
-      } else if (!drag.active && drag.id === clickedID) run("tab.select", { id: clickedID });
+      } else if (!drag.active && drag.id === clickedID) this.selectWorkspaceTab(clickedID);
     }
     cx.notify();
   },

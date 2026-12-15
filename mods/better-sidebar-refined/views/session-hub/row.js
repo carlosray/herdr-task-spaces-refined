@@ -1,10 +1,10 @@
 import { div } from 'gpui-kit';
 import { h_flex, v_flex } from 'gpui-base';
 
-export const SESSION_COMPACT_HEIGHT = 32;
+export const SESSION_COMPACT_HEIGHT = 44;
 
 export function sessionCaption(title, subtitle, theme, foreground = theme.foreground, inline = false, contextWidth = 120, titleAction = null) {
-  const text = div().min_w(0).truncate().text_size(13).text_color(foreground).child(title);
+  const text = div().min_w(0).truncate().text_size(13).text_color(foreground).tooltip(title).child(title);
   const label = titleAction
     ? h_flex().min_w(0).flex_shrink(1).gap(3).items_center()
       .child(text.flex_shrink(1).tooltip(title)).child(titleAction)
@@ -20,9 +20,9 @@ export function sessionCaption(title, subtitle, theme, foreground = theme.foregr
 }
 
 export function sessionContext(folder, task, checkout) {
-  const path = folder?.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
-  const basename = path?.replace(/\/+$/, '').split('/').at(-1);
-  return [path, task === basename ? null : task, checkout === basename ? null : checkout].filter(Boolean).join(' › ');
+  const leaf = value => value?.replace(/\/+$/, "").split("/").pop() || (value === "/" ? "/" : "");
+  const repo = leaf(folder), work = leaf(checkout);
+  return [task, repo, work].filter((part,index,parts)=>part && part!==parts[index-1]).join("  ›  ");
 }
 
 // Personal directory accents use fixed hues mixed into the current theme surface.

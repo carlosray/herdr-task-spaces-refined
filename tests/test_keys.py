@@ -36,3 +36,23 @@ class KeyBindingsTests(TestCase):
                 self.assertEqual(installed[scope]["cmd-w"], "tab.close")
                 self.assertEqual(installed[scope]["cmd-shift-w"], "better-tabs-refined.close-pane")
                 self.assertEqual(installed["global"], original["global"])
+                for style in ("task-spaces-glass", "task-spaces-islands"):
+                    self.assertEqual(installed[f"layout:{style}"], installed[scope])
+                    self.assertTrue((home / "layouts" / f"{style}.png").is_file())
+                    self.assertTrue((home / "layouts" / f"{style}.json").is_file())
+
+    def test_cmd_w_closes_the_active_pane_on_install_and_upgrade(self):
+        scope = f"layout:{installer.LAYOUT}"
+        close_pane = "better-tabs-refined.close-pane"
+        for previous in (None, "better-tabs-refined.close-tab", "terminal"):
+            with self.subTest(previous=previous), TemporaryDirectory() as folder:
+                root = Path(folder)
+                path = root / "keys.json"
+                path.write_text(json.dumps({scope: {"cmd-w": previous} if previous else {}}))
+
+                installer.install_keys(path, root / "backup")
+
+                installed = json.loads(path.read_text())[scope]
+                self.assertEqual(installed["cmd-w"], "terminal" if previous == "terminal" else close_pane)
+                self.assertEqual(installed["cmd-shift-w"], close_pane)
+                self.assertNotIn("ctrl-w", installed)

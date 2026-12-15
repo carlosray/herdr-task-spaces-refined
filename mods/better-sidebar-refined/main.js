@@ -11,12 +11,16 @@ import { Requests, RequestService } from "./views/requests.js";
 
 import { SpaceMenu, SessionMenu, DirectoryMenu } from "./views/space-menu.js";
 
+import { WorkspaceStatus } from "./views/attention-status.js";
+import { AttentionToast } from "./views/attention-toast.js";
+
 const PARTS = { "directory-menu": DirectoryMenu, "space-menu": SpaceMenu, "session-menu": SessionMenu, lists: Lists, agents: Agents, footer: Footer, "panel-toggle": PanelToggle,
-  "merge-requests": Requests, "merge-requests-service": RequestService };
+  "workspace-status": WorkspaceStatus, "merge-requests": Requests, "merge-requests-service": RequestService };
 
 export default class BetterSidebar extends View {
   init(given, cx) {
-    const Part = PARTS[props()?.view] ?? Spaces;
+    const p = props();
+    const Part = PARTS[p?.view] ?? (p?.overlay && typeof p?.title === "string" ? AttentionToast : Spaces);
     this.part = new Part();
     this.part.init(given, cx);
   }

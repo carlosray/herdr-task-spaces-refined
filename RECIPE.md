@@ -1,7 +1,25 @@
 # Task Spaces Refined
 
-Start with Herdr's desktop workspace layout. Put a collapsible sidebar at the left, the terminal and tab bar in the middle, and the file/changes inspector at the right. Use the supplied theme-independent mods and the layout-scoped shortcuts.
+Keep one Space per task across repositories and worktrees. Glass puts sessions in a quiet, floating sidebar. Switch to Islands for a navigation rail or Classic for a compact workspace.
 
-Group the sidebar by host and main checkout, with task roots and assigned linked checkouts. Under each working checkout show native agent sessions once. Show a manager link when a worker has a logical parent. Put Requests next to the file/changes and Automations views. The Task Spaces service talks to a host-local registry rather than deciding ownership from a branch name.
+![Task Spaces Refined in Glass](preview.png)
 
-Use the repository's root AGENTS.md and README to install the included layout and matching helpers. On stock Herdr, the installer can add it alongside the shipped layouts. The companion host installer sets up the registry, wrapper and coordination instructions on an already connected machine.
+## What you see
+
+The sidebar groups sessions under the task’s original directory and its other checkouts. Spaces, Agents and Archive share the same session titles and icons. A single row of scrollable tabs sits above the workspace. Merge requests and Automations open on the right. All three styles use the active Herdr theme.
+
+## How it behaves
+
+Choose a session to focus its pane. Working sessions show a spinner, blocked sessions ask for input, finished sessions have an unread indicator and idle sessions stay quiet. Drag within a directory to order sessions. In Layout → Spaces, sync the tab order or hide the tab strip. Use ⌘P to find a session, ⌘E for recent work, ⌘[ and ⌘] for tabs, and ⇧⌘[ and ⇧⌘] for Spaces. Expand a session with ⌥⌘Z.
+
+## Built from
+
+Use the repository’s AGENTS.md and README to install the layouts, shared design kit, matching mods and host helpers. Select task-spaces-glass for the gallery view. The installer leaves existing layouts available. Set up a connected remote machine separately when needed.
+
+## Watch out
+
+The host registry owns checkout assignments and session identities. Keep the task’s base directory and group sessions by their actual checkout. A linked checkout belongs to the task. Avoid restoring a second writer to a live conversation.
+
+## Done when
+
+Switching styles preserves the active terminal, task order, icon choices and sessions. The right panel leaves tabs on one line. Find, Recent and Archive show the same task and directory context as Spaces.

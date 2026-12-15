@@ -1,7 +1,10 @@
-// Adapted from Herdr's shipped agents mod, with grouping by main space and by
-// name prefix. Agents in grouped or priority views; parents take their most urgent sub-agent's place.
+import { resolveSessionTitle } from "./session-title.js";
+import { workspaceStyle, sidebarSurface } from "../ui-kit.js";
+// Adapted from Herdr's shipped agents mod, with chronological, grouped and priority views.
+// In the priority view, parents take their most urgent sub-agent's place.
 // A viewed done agent stays in Done until left.
 
+import * as herdr from "herdr";
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
@@ -15,77 +18,41 @@ import {
   shared,
   setShared,
   setAgentOrder,
-  window,
   layout,
   openOverlay,
 } from "herdr";
 import { findNode } from "./find-node.js";
-import { TEXT, ROW_END, Icon, IconButton, GroupHeader, Menu, MenuLabel, MenuOption, SidebarScroll, directoryTint, attentionRows, openSessionRead } from "./ui.js";
+import { showSidebar } from "./sidebar-visibility.js";
+import { TEXT, ROW_END, Icon, IconButton, GroupHeader, Menu, MenuLabel, MenuOption, SidebarScroll, attentionRows, openSessionRead, sidebarIcon, sessionHighlight, highlightSession, rowControlHover } from "./ui.js";
+import { hostLabel } from "../host-icons.js";
 
-import { SESSION_COMPACT_HEIGHT, sessionCaption, sessionContext } from "./session-hub/row.js";
-import { directoryForSpace } from "./tree-model.js";
+import { sessionCaption, sessionContext } from "./session-hub/row.js";
+import { checkoutFor } from "./session-hub/model.js";
+import { ATTENTION_PREFS, displayStatus } from "./attention-policy.js";
+import { agentRowId, agentSession, arrangeSessions, knownAgentProgram, sessionAgents, sessionManagers } from "./session-order.js";
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
 const narrow = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
-// To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
-function toggleSidebar() {
-  const width = findNode(layout(), "sidebar")?.size?.px;
-  if (!narrow()) setShared("sidebar.width", width);
-  // Mods edited before the rail went by width still read the flag.
-  setShared("sidebar.collapsed", !narrow());
-  run("layout.resize", {
-    id: "sidebar",
-    px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44,
-  });
-}
-
-export const knownAgentProgram = p => Boolean(p?.agent || ['codex','claude','nclaude','pi','opencode'].includes(p?.key) || /^(?:codex(?: cli)?|claude(?: code)?|nclaude|pi|open\s?code)$/i.test(p?.name??''));
-const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-
-function lead(tab, all = panes()) {
-  const mine = all.filter((p) => p.tab === tab.id && p.terminal);
-  return mine.find((p) => p.program?.agent) ?? mine.find((p) => p.focused) ?? mine[0];
-}
-
-function title(tab, l, terminal) {
-  if (tab.named && tab.name?.trim()) return tab.name;
-  const intended = terminal?.labels?.["session.title"]?.trim();
-  if (intended) return intended;
-  const prog = l?.program?.name;
-  const live = clean(l?.title);
-  const telling =
-    live &&
-    live !== prog &&
-    !/^[~/]|^[A-Za-z]:\\/.test(live) &&
-    !live.includes("@") &&
-    live.toLowerCase() !== l?.program?.key;
-  return tab.name === prog && telling ? live : tab.name;
-}
-// A native UUID is authoritative when route aliases differ between hosts.
-export function managerAddress(terminal, all, canonical, nativeManagers) {
-  const labels=terminal?.labels??{},native=labels['orchestration.parent-session'];
-  if(native) {
-    if(nativeManagers)return nativeManagers.get(native)??null;
-    const matches=all.filter(t=>canonical.has(t.address)&&(!t.state||t.state==='live')&&t.labels?.['native.session']===native);
-    return matches.length===1?matches[0].address:null;
+const HELPER_FOLDS = "helpers.folded";
+function helperChoices() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(HELPER_FOLDS) ?? "{}");
+    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  } catch {
+    return {};
   }
-  const resolve=value=>{
-    if(!value)return null;
-    const machine=terminal?.address?.includes('/')?terminal.address.split('/')[0]:null;
-    const addr=machine&&!value.includes('/')?machine+'/'+value:value;
-    return canonical.has(addr)?addr:null;
-  };
-  return resolve(labels['orchestration.parent']||labels['orchestration.parent-terminal'])||resolve(terminal?.parent);
 }
+
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
 // blocked. It's never done: it reports to its parent, and the parent's done is the news.
-const kidStatus = (k, listed) => {
-  const s = listed.get(k.address) ?? k.status;
+const kidStatus = (k, listed, preference) => {
+  const s = displayStatus(listed.get(k.address) ?? k.status, k, preference);
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
 const SORTS = [
+  { id: "created", label: "Creation time", icon: "clock" },
   { id: "priority", label: "Priority", icon: "clock" },
   { id: "grouped", label: "Grouped by space", icon: "layers" },
   { id: "parent", label: "Grouped by main space", icon: "git-branch" },
@@ -149,20 +116,10 @@ function icon(p, size, color) {
 
 // What a row calls an agent: its tab's title, or failing that its own.
 function agentLabel(spaceList, paneList, terminalByAddress) {
-  const tabs=new Map(),panesByTab=new Map();
-  for(const space of spaceList)for(const tab of space.tabs??[])tabs.set(tab.id,tab);
-  for(const pane of paneList){
-    if(!pane.terminal)continue;
-    const current=panesByTab.get(pane.tab);
-    if(!current||(!current.program?.agent&&(pane.program?.agent||(!current.focused&&pane.focused))))panesByTab.set(pane.tab,pane);
-  }
-  return (a) => {
-    const tab = tabs.get(a.tab);
-    return tab ? (tab.named || terminalByAddress.get(a.address)?.labels?.["session.title"]?.trim()
-      ? title(tab, panesByTab.get(a.tab), terminalByAddress.get(a.address))
-      : a.tab_name || title(tab, panesByTab.get(a.tab)))
-      : terminalByAddress.get(a.address)?.labels?.["session.title"]?.trim() || a.title || a.program?.name || "";
-  };
+  const tabs = new Map(spaceList.flatMap(space => (space.tabs ?? []).map(tab => [tab.id,tab])));
+  const byTerminal = new Map(paneList.filter(p => p.terminal).map(p => [p.terminal,p]));
+  return agent => resolveSessionTitle(tabs.get(agent.tab), terminalByAddress.get(agent.address),
+    byTerminal.get(agent.address), agent).title;
 }
 
 // Same group next to each other, so the list reads, and next-agent keys move, in order.
@@ -291,7 +248,7 @@ export class Agents {
 
   subRow(t, s, shown, compact) {
     const k = s.t;
-    const st = kidStatus(k, this.listed);
+    const st = kidStatus(k, this.listed, this.attentionPreference);
     const pic = icon(k.program, 14, t.foreground);
     const on = k.address === shown;
     return h_flex()
@@ -307,6 +264,10 @@ export class Agents {
       .when(on, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
       .on_click(() => this.peek(k.address))
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        this.sessionMenu(k.address, null, k, k.parent);
+      })
       .children(
         s.lines.map((l) =>
           div()
@@ -326,7 +287,7 @@ export class Agents {
           .flex_1()
           .truncate()
           .text_color(on ? t.foreground : t.muted)
-          .child(k.labels?.["session.title"]?.trim() || k.name || k.template || k.program?.name || k.address),
+          .child(resolveSessionTitle(null,k).title),
       )
       .child(this.status(t, { status: st }, compact));
   }
@@ -402,23 +363,37 @@ export class Agents {
         byHost.get(host).push(agent);
       }
       const hosts=[...byHost.keys()].sort((a,b)=>a===null?-1:b===null?1:a.localeCompare(b));
-      setAgentOrder(hosts.flatMap(m=>byHost.get(m).map(a=>a.address)));
-      rows=hosts.map(m=>v_flex().id('agent-host-'+(m||'local')).min_w(0).p(4).mb(10).rounded(9)
-        .bg(t.foreground+'04')
-        .child(opts.hostHeader(m)).children(opts.hostFolded(m)?[]:byHost.get(m).map(a=>this.agentRow(a,[],view,t))));
+      const order = [];
+      rows=hosts.map(m=>{
+        const scope=JSON.stringify(['host',m]);
+        const entries=byHost.get(m).map(a=>agentSession(a,view));
+        const ordered=this.sessionDrag?.arrange(scope,entries)??arrangeSessions(entries);
+        order.push(...ordered.map(row=>row.agent.address));
+        const hostView={...view,scope};
+        return v_flex().id('agent-host-'+(m||'local')).min_w(0).p(4).mb(10).rounded(9)
+          .child(opts.hostHeader(m))
+          .children(opts.hostFolded(m)?[]:ordered.flatMap((row,i)=>this.agentWithSubs(row.agent,i,hostView,t)));
+      });
+      setAgentOrder(order);
+    } else if (opts.mixed) {
+      const scope = JSON.stringify(['mixed-agents']);
+      const entries = view.list.map(agent=>agentSession(agent,view));
+      const ordered = this.sessionDrag?.arrange(scope,entries) ?? arrangeSessions(entries);
+      setAgentOrder(ordered.map(row=>row.agent.address));
+      rows = ordered.flatMap((row,i)=>this.agentWithSubs(row.agent,i,{...view,scope,mixed:true},t));
     } else {
       setAgentOrder(view.list.map(a=>a.address));
       rows=opts.flat ? view.list.map((a,i)=>view.collapsed?this.railRow(a,i,t):this.agentRow(a,[],view,t))
-        : view.collapsed ? view.list.flatMap((a,i)=>this.agentWithSubs(a,i,view,t))
+        : view.collapsed || view.sort.id === 'created' ? view.list.flatMap((a,i)=>this.agentWithSubs(a,i,view,t))
         : view.groups.flatMap((group,index)=>this.groupRows(group,index,view,t));
     }
 
     return v_flex()
       .size_full()
       .min_h(0)
-      .bg(t.chrome)
+      .bg(sidebarSurface(t))
       // Under the lists view's tabs, the tab bar's space divides it instead.
-      .when(opts.heading !== false, (el) => el.border_t(1).border_color(t.border))
+      .when(workspaceStyle().classic && opts.heading !== false, (el) => el.border_t(1).border_color(t.border))
       .text_size(TEXT.body)
       .when(!view.collapsed && opts.heading !== false, (el) => el.child(this.heading(view.sort, t)))
       .when(view.list.length === 0 && !view.collapsed, (el) => el.child(this.emptyMessage(t)))
@@ -439,33 +414,24 @@ export class Agents {
       if(!childrenByParent.has(terminal.parent))childrenByParent.set(terminal.parent,[]);
       childrenByParent.get(terminal.parent).push(terminal);
     }
+    for (const children of childrenByParent.values())
+      children.sort((a,b)=>(a.created_ms??Infinity)-(b.created_ms??Infinity));
     const spaceList=spaces(),paneList=panes(),states=shared('task-spaces.hosts')??{};
-    const spaceByID=new Map(spaceList.map(s=>[s.id,s])), spaceByTab=new Map();
-    for(const space of spaceList)for(const tab of space.tabs??[])spaceByTab.set(tab.id,space);
+    const spaceByID=new Map(spaceList.map(s=>[s.id,s]));
     const paneByTab=new Map();
     for(const pane of paneList)if(pane.cwd&&!paneByTab.has(pane.tab))paneByTab.set(pane.tab,pane);
     const reported=agents();
     const native=attentionRows(reported,focus?.terminal||reported.find(a=>a.focused)?.address,all);
-    const unordered=[...native], known=new Set(native.map(a=>a.address));
-    for(const [i,p] of paneList.entries()) {
-      const t=terminalByAddress.get(p.terminal),tool=t?.labels?.['agent.tool'];
-      if(!t||t.state!=='live'||known.has(p.terminal)||
-        !(knownAgentProgram(p.program)||['codex','claude','nclaude','pi','opencode'].includes(tool)))continue;
-      const sp=spaceByTab.get(p.tab);if(!sp)continue;
-      known.add(p.terminal);
-      const program=knownAgentProgram(p.program)?p.program:{key:tool,name:tool,agent:true,icon:`icons/${tool==='nclaude'?'claude':tool}.svg`,tint:true};
-      unordered.push({address:p.terminal,pane:p.pane,space:sp.id,space_name:sp.name,tab:p.tab,
-        tab_name:sp.tabs.find(tab=>tab.id===p.tab)?.name,program,status:'unknown',focused:Boolean(p.focused),seq:1000000+i});
-    }
+    const unordered = sessionAgents(native, spaceList, paneList, terminalByAddress);
+    this.attentionPreference = shared(ATTENTION_PREFS) ?? {};
     this.listed = new Map(unordered.map((a) => [a.address, a.status]));
     this.track(unordered, now);
     this.hold(unordered);
     const byPriority = !nested && sort.id === "priority";
-    const urgency = nested?null:this.urgencies(unordered, childrenByParent);
-    const ordered = byPriority ? this.byUrgency(unordered, urgency) : unordered;
-    const context=new Map(), paints=new Map(), assignmentBySpace=new Map(), mainOwners=new Map();
+    const urgency = byPriority ? this.urgencies(unordered, childrenByParent) : null;
+    const context=new Map(), assignmentBySpace=new Map(), mainOwners=new Map();
     const parents=nested?{}:shared('better-sidebar.space-parents')??{};
-    const colors=nested?{}:shared('better-sidebar.directory-colors')??{};
+
     const t=nested?null:theme();
     for(const [host,state] of Object.entries(states)){
       for(const [id,task] of Object.entries(state.tasks??{}))if(task.main_space?.space)
@@ -487,43 +453,50 @@ export class Agents {
       const name=taskSpace?.name||task?.name||s.name;
       const child=(assignment?.folder||(task?.main===false&&!mainOwners.has(s.id)?task.folder:null))?.replace(/\/+$/,'').split('/').pop();
       context.set(s.id,sessionContext(path,name,child));
-      if(!nested){
-        const folder=directoryForSpace(s,states,paneList,parents);
-        const base=directoryTint(machine,folder,t,t.chrome,colors);
-        if(base)paints.set(s.id,{base,hover:directoryTint(machine,folder,t,t.hover,colors),selected:directoryTint(machine,folder,t,t.selected,colors)});
+    }
+    if (!nested) {
+      // A Space can have multiple checkouts, and a tab can have split panes.
+      const byTerminal = new Map(paneList.map(p=>[p.terminal,p]));
+      for (const agent of unordered) {
+        const pane = byTerminal.get(agent.address);
+        const machine = agent.address.includes("/") ? agent.address.split("/")[0] : "local";
+        const host = states[machine];
+        const cwd = pane?.cwd ?? terminalByAddress.get(agent.address)?.cwd;
+        const checkout = checkoutFor(host,cwd);
+        const repo = checkout?.repo?.replace(/\/\.git\/?$/,"");
+        const task = spaceByID.get(agent.space)?.name || host?.tasks?.[checkout?.task]?.name || agent.space_name;
+        if (cwd) context.set(agent.address,sessionContext(repo || cwd,task,checkout?.folder || cwd));
       }
     }
-    const canonical = new Set([...unordered.map(a=>a.address),...paneList.map(p=>p.terminal).filter(Boolean)]);
-    const nativeManagers = new Map();
-    for (const terminal of all) {
-      const native = terminal.labels?.["native.session"];
-      if (native && canonical.has(terminal.address) && (!terminal.state || terminal.state === "live"))
-        nativeManagers.set(native, nativeManagers.has(native) ? null : terminal.address);
-    }
+    const {canonical, managers} = sessionManagers(unordered, paneList, all, terminalByAddress);
+    const ordered = byPriority ? this.byUrgency(unordered, urgency) : nested || flat ? unordered
+      : arrangeSessions(unordered.map(a=>agentSession(a,{terminalByAddress,managers}))).map(row=>row.agent);
     const label = agentLabel(spaceList,paneList,terminalByAddress);
     const groupOf = nested?null:grouping(sort.id, label);
     const list = groupOf ? gatherGroups(ordered, groupOf, sort.id) : ordered;
     return {
       sort,
+      helpersFolded: herdr.layoutOptions?.()?.helpers === "folded",
+      helperChoices: helperChoices(),
       count: unordered.length,
-      all,
       now,
+      sessionHighlight: this.refinedChrome ? sessionHighlight() : undefined,
       byPriority,
       collapsed: narrow(),
       shown: focus?.agent,
       list,
       label,
-      context, paints, native, childrenByParent,
-      paneList, spaceList, terminalByAddress, canonical, nativeManagers, icons:shared('agent-settings.icons')??{},
+      context, native, childrenByParent,
+      paneList, spaceList, terminalByAddress, canonical, managers, icons:shared('agent-settings.icons')??{},
       agentByAddress:new Map(unordered.map(agent=>[agent.address,agent])), hosts:states, focus,
-      groups: nested?[]:this.makeGroups(list, groupOf, byPriority, urgency),
+      groups: nested||(!groupOf&&!byPriority)?[]:this.makeGroups(list, groupOf, byPriority, urgency),
     };
   }
 
   // An agent's urgency is its own or its most urgent sub-agent's.
   urgencies(list, childrenByParent) {
     const kids = (a) =>
-      this.tree(childrenByParent, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0);
+      this.tree(childrenByParent, a.address).map((s) => RANK[kidStatus(s.t, this.listed, this.attentionPreference)] ?? 0);
     return new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...kids(a))]));
   }
 
@@ -539,7 +512,7 @@ export class Agents {
   makeGroups(rest, groupOf, byPriority, urgency) {
     const groups = [];
     for (const a of rest) {
-      const rank = urgency.get(a.address) ?? 0;
+      const rank = urgency?.get(a.address) ?? 0;
       const group = groupOf ? groupOf(a) : { id: `sec-${rank}`, label: SECTION[rank] };
       if (groups.at(-1)?.id === group.id) groups.at(-1).members.push(a);
       else
@@ -582,7 +555,7 @@ export class Agents {
   expandRow(t) {
     if (this.refinedChrome) return h_flex().h(28).flex_none().justify_center().items_center()
       .child(IconButton({ id: "expand-sidebar", icon: "panel-left", label: "Expand sidebar", t,
-        onClick: toggleSidebar }).size(24).text_color(t.muted));
+        onClick: showSidebar }).size(24).text_color(t.muted));
     return h_flex()
       .h(28)
       .items_center()
@@ -593,7 +566,7 @@ export class Agents {
           .text_size(TEXT.body)
           .text_color(t.dim)
           .hover((s) => s.text_color(t.foreground))
-          .on_click(toggleSidebar)
+          .on_click(showSidebar)
           .child("»"),
       );
   }
@@ -625,11 +598,26 @@ export class Agents {
     });
   }
 
+  helperState(a, subs, view) {
+    const key = JSON.stringify([a.address, view.terminalByAddress.get(a.address)?.created_ms ?? null]);
+    const statuses = subs.map(s => kidStatus(s.t, this.listed, this.attentionPreference));
+    const forced = statuses.includes("blocked");
+    const folded = (view.helperChoices?.[key] ?? view.helpersFolded) === true;
+    return { key, statuses, forced, folded: folded && !forced };
+  }
+
+  toggleHelpers(state, cx) {
+    if (state.forced) return;
+    localStorage.setItem(HELPER_FOLDS, JSON.stringify({ ...helperChoices(), [state.key]: !state.folded }));
+    cx.notify();
+  }
+
   agentWithSubs(a, i, view, t) {
     if (view.collapsed) return [this.railRow(a, i, t)];
     const subs = this.tree(view.childrenByParent, a.address, [], view.canonical, true);
-    const row = this.agentRow(a, subs, view, t);
-    if (this.folded.has(a.address)) return [row];
+    const state = subs.length ? this.helperState(a, subs, view) : null;
+    const row = this.agentRow(a, subs, view, t, state);
+    if (state?.folded) return [row];
     return [row, ...subs.map((s) => this.subRow(t, s, view.shown, view.byPriority))];
   }
 
@@ -662,112 +650,67 @@ export class Agents {
       );
   }
 
-  agentRow(a, subs, view, t) {
+  agentRow(a, subs, view, t, helperState) {
     const lit = a.focused || view.activeAgent === a.address;
     const terminal=view.terminalByAddress.get(a.address);
     const tool = terminal?.labels?.["agent.tool"];
     const program = view.icons?.[tool ?? a.program?.key] ?? a.program;
     const pic = this.refinedChrome && (!program?.icon || program.shell || program.key === "shell")
       ? Icon("terminal", 16).text_color(t.muted) : icon(program, 16, t.foreground);
-    const parent = managerAddress(terminal,view.all,view.canonical,view.nativeManagers);
+    const parent = view.managers.get(a.address);
     const parentAgent = view.agentByAddress?.get(parent);
-    const parentName = parentAgent ? view.label(parentAgent) : view.terminalByAddress.get(parent)?.labels?.['session.title'] || parent;
+    const parentName = parentAgent ? view.label(parentAgent) : view.terminalByAddress.has(parent) ? resolveSessionTitle(null,view.terminalByAddress.get(parent)).title : parent;
     const managerBadge = parent ? IconButton({ id: `managed-by-${a.address}`, icon: "manager", iconSize: 12,
       label: `Managed by ${parentName}`, muted: true, t,
       onClick: () => run("pane.focus", { terminal: parent }),
     }).size(this.refinedChrome ? 18 : 20)
       .when(this.refinedChrome, button => button.text_color(t.muted))
-      .hover(button => button.bg(t.hover).text_color(t.accent)) : null;
-    const paint=view.paint??view.paints?.get(a.space);
+      .hover(button => rowControlHover(button, t)) : null;
+    const paint=view.nested ? view.paint : null;
     const showTime = !this.refinedChrome || (view.width >= 300 && !view.nested);
     const when = showTime ? this.since(a) : null;
     // An agent on another machine (`vps/t7`) says which.
     return h_flex()
       .id(`ag-${a.address}`)
       .px(ROW_END.padding)
-      .h(this.refinedChrome ? 32 : view.nested ? 30 : SESSION_COMPACT_HEIGHT)
+      .h(view.nested ? 32 : workspaceStyle().session)
       .flex_none()
-      .rounded(this.refinedChrome ? 6 : 8)
+      .rounded(this.refinedChrome ? workspaceStyle().radius : 8)
       .items_center()
-      .gap(this.refinedChrome ? 6 : 9)
-      .when(!view.nested&&Boolean(paint?.base),el=>el.bg(paint.base))
-      .when(lit, el=>el.bg(paint?.selected||t.selected))
+      .gap(view.aligned ? ROW_END.gap : this.refinedChrome ? 6 : 9)
+
+      .when(lit, el=>highlightSession(el,t,view.sessionHighlight,paint?.selected||t.selected))
       .cursor_pointer()
-      .when(!lit, row => row.hover(el=>el.bg(paint?.hover||t.hover)))
+      .when(!lit, row => row.hover(el=>el.bg(paint?.hover || (view.aligned ? t.foreground+'14' : t.hover))))
       .on_click(() => {if(!this.sessionDrag?.suppressClick()){openSessionRead(a.address);run("pane.focus", { pane: a.pane });}})
       .on_mouse_down("right",(_e,cx)=>{cx.stop_propagation();this.sessionMenu(a.address,a.space,terminal,this.refinedChrome ? parent : null,parentName);})
-      .when(this.sessionDrag,el=>el
-        .on_mouse_down("left",(e,cx)=>this.sessionDrag.begin(a.address,a.tab,a.space,e,cx))
-        .on_mouse_up("left",(e,cx)=>this.sessionDrag.drop(a.space,e,cx)))
-      .when(this.sessionDrag?.tracking,el=>el.on_mouse_move((e,cx)=>{
-        cx.stop_propagation();this.sessionDrag.over(a.space,e,cx);
-      }))
-      .when(Boolean(pic), (el) => el.child(this.agentIcon(a, pic, subs)))
+      .when(this.sessionDrag,el=>this.sessionDrag.bind(el,view.scope,agentRowId(terminal,a.address),a.address,a.tab,a.space,t))
+      .when(Boolean(pic), (el) => el.child(this.agentIcon(a, view.aligned ? sidebarIcon(pic) : pic, helperState, t)
+        .when(view.mixed, icon=>icon.tooltip(hostLabel(a.address.includes('/') ? a.address.split('/')[0] : null)))))
       .child(this.agentName(a, view, t, lit, this.refinedChrome ? managerBadge : null))
       .when(!this.refinedChrome && Boolean(managerBadge), el => el.child(managerBadge))
-      .when(subs.length > 0, (el) => el.child(this.foldButton(a, subs, t)))
+      .when(Boolean(helperState), (el) => el.child(this.foldButton(a, subs, t, helperState)))
       .child(h_flex().flex_none().gap(ROW_END.gap).items_center()
         .when(showTime, el => el.child(h_flex().w(ROW_END.time).flex_none().justify_end()
-          .text_size(TEXT.caption).text_color(this.refinedChrome ? t.muted : t.dim).child(when ? duration(view.now - when) : "")))
+          .text_size(TEXT.caption).text_color(this.refinedChrome ? t.muted : t.dim).child(when && (workspaceStyle().classic || view.now - when >= 60000) ? duration(view.now - when) : "")))
         .child(h_flex().min_w(ROW_END.status).flex_none().justify_center().items_center()
           .child(this.status(t, a, view.byPriority))));
   }
 
   sessionMenu(address, space, terminal, manager, managerName) {
     const nativeAgent=agents().find(a=>a.address===address);
-    openOverlay({mod:'better-sidebar-refined',kind:'popup',width:230,height:(terminal?.labels?.['native.session']?110:78)+(nativeAgent?.status==='idle'?32:0)+(manager?32:0),
+    openOverlay({mod:'better-sidebar-refined',kind:'popup',width:230,height:(terminal?.labels?.['native.session']?110:78)+(nativeAgent?.status==='idle'?32:0)+(manager?32:0)+(terminal?32:0)+(space&&terminal?32:0),
       props:{view:'session-menu',terminal:address,space,manager,managerName,native:terminal?.labels?.['native.session'],status:nativeAgent?.status,active:Boolean(nativeAgent?.focused||focused()?.terminal===address||(nativeAgent?.pane&&focused()?.pane===nativeAgent.pane)),generation:terminal?.created_ms}});
   }
 
-  // A tab with no agent, under its space in the lists view: its program and its name.
-  tabRow(w, tab, lit, t, view) {
-    const l = lead(tab,view.paneList);
-    const terminal = view.terminalByAddress.get(l?.terminal);
-    const tool = terminal?.labels?.["agent.tool"];
-    const program = knownAgentProgram(l?.program) ? l.program :
-      tool && ["claude","nclaude","codex","pi","opencode"].includes(tool)
-        ? {key:tool,agent:true,icon:`icons/${tool === "nclaude" ? "claude" : tool}.svg`,tint:true} : l?.program;
-    // The tab's title, as Herdr's tab bar shows it.
-    const name = title(tab,l,terminal);
-    // A mod's pane runs no program, but the mod may publish an icon, as Better Tabs reads it.
-    const modIcon = shared("mod-icons")?.[view.paneList.find((p) => p.tab === tab.id && p.mod)?.mod];
-    const pic =
-      icon(view.icons?.[tool??program?.key]??program, 16, t.dim) ?? (modIcon ? svg(modIcon).size(16).flex_none().text_color(t.dim) : null);
-    return h_flex()
-      .id(`tab-${tab.id}`)
-      .when(this.sessionDrag,el=>el
-        .on_mouse_down("left",(e,cx)=>this.sessionDrag.begin(l?.terminal,tab.id,w.id,e,cx))
-        .on_mouse_up("left",(e,cx)=>this.sessionDrag.drop(w.id,e,cx)))
-      .when(this.sessionDrag?.tracking,el=>el.on_mouse_move((e,cx)=>{
-        cx.stop_propagation();this.sessionDrag.over(w.id,e,cx);
-      }))
-      .on_mouse_down("right",(_e,cx)=>{cx.stop_propagation();if(l?.terminal)this.sessionMenu(l.terminal,w.id,terminal);})
-      .px(8)
-      .h(30)
-      .flex_none()
-      .rounded(8)
-      .items_center()
-      .gap(9)
-      .when(lit, (el) => el.bg(view.paint?.selected||t.selected))
-      .cursor_pointer()
-      .when(!lit, el => el.hover(s => s.bg(view.paint?.hover || t.hover)))
-      .on_click(() => {
-        if(this.sessionDrag?.suppressClick())return;
-        openSessionRead(l?.terminal);run("space.select", { id: w.id });
-        run("tab.select", { id: tab.id });
-      })
-      .child(pic ?? div().w(16).flex_none())
-      .child(sessionCaption(name,null,t,lit?t.foreground:t.muted));
-  }
-
   // With sub-agents, clicking the icon folds them.
-  agentIcon(a, pic, subs) {
+  agentIcon(a, pic, state, t) {
     return div()
       .id(`agent-fold-${a.address}`)
-      .when(subs.length > 0, (el) =>
-        el.on_click((_e, cx) => {
+      .when(Boolean(state && !state.forced), (el) =>
+        el.rounded(4).cursor_pointer().hover(s=>rowControlHover(s, t)).on_click((_e, cx) => {
           cx.stop_propagation();
-          this.toggleFold(a.address, cx);
+          this.toggleHelpers(state, cx);
         }),
       )
       .child(pic);
@@ -775,18 +718,17 @@ export class Agents {
 
   // The tab's title, then quietly its space; nested under its space's row, its program.
   agentName(a, view, t, lit = a.focused, titleAction = null) {
-    const context=view.context?.get(a.space)??a.space_name;
+    const context=view.context?.get(a.address)??view.context?.get(a.space)??a.space_name;
     const foreground=a.status==="idle"&&!lit?t.muted:t.foreground;
-    const subtitle = view.nested || (this.refinedChrome && view.width < 240) ? null : context;
-    return sessionCaption(view.label(a), subtitle, t, foreground, !view.nested,
+    const subtitle = view.nested ? null : [context, a.address.includes("/") ? hostLabel(a.address.split("/")[0]) : null].filter(Boolean).join(" · ");
+    return sessionCaption(view.label(a), subtitle, t, foreground, false,
       this.refinedChrome && view.width < 300 ? 74 : 120, titleAction);
   }
 
   // The fold chevron; folded, the count too, colored by the most urgent one.
-  foldButton(a, subs, t) {
-    const statuses = subs.map((s) => kidStatus(s.t, this.listed));
-    const top = statuses.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
-    const open = !this.folded.has(a.address);
+  foldButton(a, subs, t, state) {
+    const top = state.statuses.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
+    const open = !state.folded;
     return div()
       .id(`fold-${a.address}`)
       .h(18)
@@ -796,13 +738,14 @@ export class Agents {
       .items_center()
       .rounded(4)
       .text_size(TEXT.caption)
-      .text_color(open ? t.dim : (t[top] ?? t.dim))
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .on_click((_e, cx) => {
-        cx.stop_propagation();
-        this.toggleFold(a.address, cx);
-      })
+      .text_color(state.forced ? t.blocked : open ? t.dim : (t[top] ?? t.dim))
+      .when(state.forced, el => el.tooltip("Helper needs input"))
+      .when(!state.forced, el => el.cursor_pointer()
+        .hover(s => rowControlHover(s, t))
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.toggleHelpers(state, cx);
+        }))
       .child(Icon(`chevron-${open ? "down" : "right"}`, 11))
       .when(!open, (el) => el.child(String(subs.length)));
   }

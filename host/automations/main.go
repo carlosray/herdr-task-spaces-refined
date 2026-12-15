@@ -400,7 +400,7 @@ func putCmd(args []string) error {
 		given = append(given, k)
 	}
 	a := config.Automation{
-		Name: in.Name, Cron: in.Cron, Manual: in.Manual, Machine: in.Machine, Repo: in.Repo, Workspace: in.Workspace, WorkspaceID: in.WorkspaceID,
+		Name: in.Name, Cron: in.Cron, Manual: in.Manual, Machine: in.Machine, Repo: in.Repo, Workspace: in.Workspace, WorkspaceID: in.WorkspaceID, WorkspaceName: in.WorkspaceName,
 		Agent: in.Agent, Model: in.Model, Template: in.Template, Prompt: in.Prompt, Workflow: in.Workflow,
 		MCPConfig: in.MCPConfig, AgentArgs: in.AgentArgs, TimeoutMinutes: in.TimeoutMinutes,
 		CatchUpMinutes: in.CatchUpMinutes, Disabled: in.Disabled,

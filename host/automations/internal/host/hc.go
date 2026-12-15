@@ -21,7 +21,7 @@ import (
 // worktree run needs now that no Herdr makes the worktree for us.
 type hcOps interface {
 	Run(cwd string, labels map[string]string, argv []string) (string, error)
-	SpaceExists(machine, id string) (bool, error)
+	EnsureSpace(machine, id, name, folder, replacement string) (string, error)
 	AgentLauncherOn(machine string) (string, error)
 	Wait(address string, timeout time.Duration) (hc.Wait, error)
 	Get(address string) (hc.Terminal, error)
@@ -76,12 +76,13 @@ func (h *hcHost) Provision(a config.Automation) (Session, error) {
 		argv[0] = launcher
 	}
 	if a.Workspace == config.WorkspaceExisting {
-		exists, e := h.ops.SpaceExists(a.Machine, space)
-		if e != nil {
-			return Session{WorkspaceID: space}, fmt.Errorf("verify target Space: %w", e)
+		name := strings.TrimSpace(a.WorkspaceName)
+		if name == "" {
+			name = a.Name
 		}
-		if !exists {
-			return Session{WorkspaceID: space}, fmt.Errorf("target Space %s no longer exists; choose an existing Space", space)
+		space, err = h.ops.EnsureSpace(a.Machine, a.WorkspaceID, name, cwd, newID("sp"))
+		if err != nil {
+			return Session{WorkspaceID: a.WorkspaceID}, fmt.Errorf("resolve target Space: %w", err)
 		}
 	}
 	// An id the app does not know becomes a new space or tab, unnamed, so it
