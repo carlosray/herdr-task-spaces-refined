@@ -4,6 +4,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +20,8 @@ ARCHIVED = '33333333-3333-4333-8333-333333333333'
 
 class LiveSessionTests(unittest.TestCase):
     def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
         self.record = {
             'version': 2, 'terminal': 't1', 'tool': 'codex', 'nativeId': ACTIVE,
             'ownerPid': 101, 'ownerBirth': 'process-birth', 'generation': 'current-launch',
@@ -29,12 +32,12 @@ class LiveSessionTests(unittest.TestCase):
             'labels': {'agent.tool': 'codex', 'agent.pid': '101', 'agent.launch': 'current-launch',
                        'native.session': PREVIOUS},
         }
-        self.record_file = Path(self.enterContext(tempfile.TemporaryDirectory())) / 't1.json'
-        self.enterContext(patch.object(probe, 'record_path', return_value=self.record_file))
-        self.enterContext(patch.object(probe, 'process_start_identity', return_value='process-birth'))
-        self.enterContext(patch.object(
+        self.record_file = Path(stack.enter_context(tempfile.TemporaryDirectory())) / 't1.json'
+        stack.enter_context(patch.object(probe, 'record_path', return_value=self.record_file))
+        stack.enter_context(patch.object(probe, 'process_start_identity', return_value='process-birth'))
+        stack.enter_context(patch.object(
             probe, 'run', side_effect=lambda args: subprocess.CompletedProcess(args, 0, json.dumps(self.terminal))))
-        self.open_ids = self.enterContext(patch.object(probe, 'owned_open_ids', return_value=[ACTIVE, PREVIOUS]))
+        self.open_ids = stack.enter_context(patch.object(probe, 'owned_open_ids', return_value=[ACTIVE, PREVIOUS]))
 
     def verify(self, requested_id=None):
         self.record_file.write_text(json.dumps(self.record))

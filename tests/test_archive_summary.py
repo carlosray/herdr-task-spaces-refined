@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,7 +36,9 @@ def message(role, text=None, content=None, **extra):
 
 class ArchiveSummaryTests(unittest.TestCase):
     def setUp(self):
-        self.scratch = self.enterContext(tempfile.TemporaryDirectory(prefix='archive-summary-'))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.scratch = stack.enter_context(tempfile.TemporaryDirectory(prefix='archive-summary-'))
         self.home = Path(self.scratch)
 
     def summary(self, tool, native_id, home=None):
