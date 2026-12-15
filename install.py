@@ -16,12 +16,14 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 LAYOUT = 'task-spaces-refined'
+WORKSPACE_STYLES = (LAYOUT, 'task-spaces-glass', 'task-spaces-islands')
 START = '<!-- task-spaces-refined:agents -->'
 END = '<!-- /task-spaces-refined:agents -->'
 HOST_FILES = {
     'host/herdr_task.py': '.local/bin/herdr-task',
     'host/herdr-agent.sh': '.local/bin/herdr-agent',
     'host/herdr-session.py': '.config/agent-dev/herdr-session.py',
+    'host/herdr_tui.py': '.config/agent-dev/herdr_tui.py',
     'host/shell.sh': '.config/agent-dev/herdr-shell.sh',
     'host/opencode-model.py': '.config/agent-dev/opencode-model.py',
 }
@@ -90,6 +92,12 @@ def host_files(home, opts):
             if not opts.no_wrapper or source == 'host/herdr_task.py'}
 
 
+def retired(relative):
+    return relative.parts[1] in {'linked-files-refined', 'linked-changes-refined'} or relative.as_posix() in {
+        'mods/better-sidebar-refined/views/workdirs.js', 'mods/better-config-refined/model.js',
+    }
+
+
 def local_code_files(home, app_home, opts):
     targets = host_files(home, opts)
     if not opts.host_only:
@@ -97,7 +105,7 @@ def local_code_files(home, app_home, opts):
             if source.is_file() and source.suffix in {'.js', '.py', '.sh'}:
                 relative = source.relative_to(ROOT)
                 # The updater must always understand the current installer flags.
-                if relative != Path('mods/better-config-refined/update.py'):
+                if not retired(relative) and relative != Path('mods/better-config-refined/update.py'):
                     targets[relative] = app_home/relative
     return targets
 
@@ -177,8 +185,12 @@ def install_keys(keys, backup):
     # Remove the old default on upgrade so Ctrl+W reaches the terminal.
     if refined.get('ctrl-w') == 'better-tabs-refined.close-tab':
         del refined['ctrl-w']
+    # Upgrade the old Cmd+W default to close the focused pane.
+    if refined.get('cmd-w') == 'better-tabs-refined.close-tab':
+        del refined['cmd-w']
     for scope, mapping in additions.items():
-        current[scope] = {**mapping, **current.get(scope, {})}
+        inherited = refined if scope in {f'layout:{name}' for name in WORKSPACE_STYLES[1:]} and scope not in current else {}
+        current[scope] = {**mapping, **inherited, **current.get(scope, {})}
     if json.dumps(current) != previous:
         with tempfile.TemporaryDirectory() as temp:
             content = Path(temp)/'keys.json'
@@ -186,15 +198,72 @@ def install_keys(keys, backup):
             install_file(content, keys, backup)
 
 
+def install_attention_settings(app_home, backup):
+    # The native sound runs before the notification mod can filter it.
+    # Retain the previous sound choice for Refined and leave custom files in place.
+    path = app_home / 'settings.json'
+    preferences = app_home / 'data/task-spaces-refined-attention.json'
+    current = json.loads(path.read_text()) if path.is_file() else {}
+    sounds = current.setdefault('sounds', {})
+    with tempfile.TemporaryDirectory() as temp:
+        draft = Path(temp) / 'settings.json'
+        if not preferences.exists():
+            draft.write_text(json.dumps({'sounds': sounds.get('enabled', True)}, indent=2) + '\n')
+            install_file(draft, preferences, backup, 0o600)
+        if sounds.get('enabled') is not False:
+            sounds['enabled'] = False
+            draft.write_text(json.dumps(current, indent=2) + '\n')
+            install_file(draft, path, backup, 0o600)
+
+
+def install_layout(app_home, backup, name=LAYOUT):
+    relative = Path(f'layouts/{name}.json')
+    source, dest = ROOT/relative, app_home/relative
+    if dest.is_file():
+        try:
+            old = json.loads(dest.read_text())
+        except ValueError:
+            old = None
+        if isinstance(old, dict):
+            # Keep explicit root palette overrides. Native picker state lives
+            # separately under layouts/.state and is never installed here.
+            overrides = {key: old[key] for key in ('theme', 'colors') if key in old}
+            if overrides:
+                layout = json.loads(source.read_text())
+                layout.update(overrides)
+                with tempfile.TemporaryDirectory() as temp:
+                    staged = Path(temp)/dest.name
+                    staged.write_text(json.dumps(layout, indent=2)+'\n')
+                    install_file(staged, dest, backup)
+                return
+    install_file(source, dest, backup)
+
+
+def install_themes(app_home, backup):
+    for source in sorted((ROOT/'themes').glob('*.json')):
+        dest = app_home/source.relative_to(ROOT)
+        # A theme slug may already be in use, even by the currently shown layout.
+        if not dest.exists() and not dest.is_symlink():
+            install_file(source, dest, backup)
+    for source in sorted((ROOT/'themes/task-spaces-refined-licenses').glob('*.txt')):
+        install_file(source, app_home/source.relative_to(ROOT), backup)
+
+
 def desktop_install(home, backup, opts, local_code):
     ensure_dependencies(['herdr-app', *([] if opts.no_automations else ['go'])])
     app_home = Path(os.environ.get('HERDR_APP_HOME', home/'.config/herdr-app'))
-    layout = ROOT/f'layouts/{LAYOUT}.json'
-    install_file(layout, app_home/layout.relative_to(ROOT), backup)
+    for name in WORKSPACE_STYLES:
+        preview = ROOT/'layouts'/f'{name}.png'
+        if preview.is_file():
+            install_file(preview, app_home/preview.relative_to(ROOT), backup)
+        install_layout(app_home, backup, name)
+    install_themes(app_home, backup)
     for tree in ('mods', 'icons'):
         for source in sorted((ROOT/tree).rglob('*')):
             if source.is_file():
                 relative = source.relative_to(ROOT)
+                if retired(relative):
+                    continue
                 dest = app_home/relative
                 # Preserve any local mod settings when refreshing a mod.
                 if dest.name == 'mod.json' and dest.is_file():
@@ -209,6 +278,7 @@ def desktop_install(home, backup, opts, local_code):
                         continue
                 install_file(local_code.get(relative, source), dest, backup, 0o755 if source.suffix == '.py' else 0o644)
     install_keys(app_home/'keys.json', backup)
+    install_attention_settings(app_home, backup)
     share = home/'.local/share/herdr-task-spaces-refined'
     install_file(ROOT/'install.py', share/'install.py', backup)
     with tempfile.TemporaryDirectory() as temp:
@@ -218,7 +288,7 @@ def desktop_install(home, backup, opts, local_code):
         preferences.write_text(json.dumps([flag for flag in ['no_wrapper', 'no_instructions', 'no_hooks'] if getattr(opts, flag)]))
         install_file(preferences, share/'host-options.json', backup)
         install_file(payload, share/'host-bundle.zip', backup)
-    print(f'Choose {LAYOUT} in Herdr’s layout switcher.')
+    print('Choose task-spaces-glass in Herdr’s layout switcher for the gallery view.')
 
 
 def record_installation(home, backup, opts):

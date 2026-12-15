@@ -17,7 +17,10 @@ while [ "$#" -gt 0 ]; do
         --herdr-title) display_title=$2 ;;
         --herdr-task) selected_task=$2 ;;
         --herdr-new-task) new_task=$2 ;;
-        --herdr-model) model_options=(--herdr-model "$2") ;;
+        --herdr-model)
+          case "$2" in ''|-*|*[[:space:][:cntrl:]]*) printf '%s\n' 'Invalid model identifier.' >&2; exit 2;; esac
+          [ "${#2}" -le 512 ] || { printf '%s\n' 'Model identifier is too long.' >&2; exit 2; }
+          model_options=(--herdr-model "$2") ;;
       esac
       shift 2 ;;
     *) break ;;
@@ -95,6 +98,8 @@ if [ "$utility" = false ] && { [ -z "$space" ] || [ "$human_shell" = true ] || [
   [ -z "$current_terminal" ] || resolve_options+=(--current-terminal "$current_terminal")
   current_space=$(printf '%s' "$source_meta" | jq -r '.labels["herdr.space"] // empty')
   [ -z "$current_space" ] || resolve_options+=(--current-space "$current_space")
+  current_task=$(printf '%s' "$source_meta" | jq -r '.labels["orchestration.task"] // empty')
+  [ -z "$current_task" ] || resolve_options+=(--current-task "$current_task")
   [ -z "$display_title" ] || resolve_options+=(--title "$display_title")
   [ -z "$selected_task" ] || resolve_options+=(--task "$selected_task")
   [ -z "$new_task" ] || resolve_options+=(--new-task "$new_task")
@@ -104,11 +109,31 @@ if [ "$utility" = false ] && { [ -z "$space" ] || [ "$human_shell" = true ] || [
   if [ -n "$existing" ]; then exec "$hc" attach "$existing"; fi
   destination=$(printf '%s' "$context" | jq -er '.space')
   display_title=$(printf '%s' "$context" | jq -er '.title')
+  target_cwd=$(printf '%s' "$context" | jq -r '.cwd // empty')
+  started=$(printf '%s' "$context" | jq -r '.started // empty')
+  promote=$(printf '%s' "$context" | jq -r '.promote // empty')
+  # A same-Space shell is not proof of the current Treehouse acquisition either.
+  # The guarded launch returns an exact terminal, never a request to run the agent here.
+  route_kind=$(printf '%s' "$context" | jq -er '
+    if .flat == true then "managed" elif .flat == false and (has("pool_lease")|not) then "legacy"
+    else error("Unknown checkout routing metadata; update the Herdr launcher and resolver together.") end')
+  if [ "$route_kind" = managed ]; then
+    intent=$(printf '%s' "$context" | jq -er '.intent')
+    address=$(python3 -B "$resolver" --open-flat-tab "$intent" "$helper" "$tool" "$@")
+    if [ "$nested" = true ]; then
+      parent=$(printf '%s' "$source_meta" | jq -r '.address // empty')
+      native=$(printf '%s' "$source_meta" | jq -r '.labels["native.session"] // empty')
+      [ -z "$parent" ] || "$hc" label "$address" "orchestration.parent=$parent" >/dev/null
+      [ -z "$native" ] || "$hc" label "$address" "orchestration.parent-session=$native" >/dev/null
+    fi
+    exec "$hc" attach "$address"
+  fi
   # Labels cannot safely rehome an already adopted pane. Open a fresh terminal.
-  if [ -n "${HC_TERMINAL_ID:-}" ] && [ "$space" != "$destination" ]; then
+  if [ -n "${HC_TERMINAL_ID:-}" ] && { [ "$space" != "$destination" ] || { [ -n "$target_cwd" ] && [ "$target_cwd" != "$cwd" ]; }; }; then
     unset HC_TERMINAL_ID HERDR_AGENT_PID HERDR_AGENT_TOOL HERDR_AGENT_LAUNCH_ID
     terminal_meta=''
   fi
+  [ -z "$target_cwd" ] || cwd=$target_cwd
   space=$destination
 fi
 if [ -z "$space" ]; then
@@ -121,6 +146,7 @@ if [ -z "${HC_TERMINAL_ID:-}" ]; then
            --label "herdr.space=$space" --label "agent.tool=$tool")
   if [ -n "$context" ]; then
     launch=$(printf '%s' "$context" | jq -er '.launch')
+    [ -z "$started" ] || options+=(--label "cli.started=$started" --label "cli.promote=$promote")
     options+=(--name "agent-${launch:0:12}"       --label "herdr.tab=$(printf '%s' "$context" | jq -er '.tab')"       --label "orchestration.task=$(printf '%s' "$context" | jq -er '.task')"       --label "session.title=$display_title")
     if [ "$nested" = true ]; then
       parent=$(printf '%s' "$source_meta" | jq -r '.address // empty')
@@ -139,7 +165,11 @@ fi
 if [ -n "$display_title" ]; then
   "$hc" label "$HC_TERMINAL_ID" "session.title=$display_title" >/dev/null
 fi
-# Existing Herdr panes remain the same terminal. Adopt an unlabelled terminal.
+# Preserve the existing tab when a console pane is already in the verified Space.
+if [ -n "$context" ]; then
+  [ -z "$started" ] || "$hc" label "$HC_TERMINAL_ID" "cli.started=$started" "cli.promote=$promote" >/dev/null
+  "$hc" label "$HC_TERMINAL_ID" "orchestration.task=$(printf '%s' "$context" | jq -er '.task')" >/dev/null
+fi
 if ! printf '%s' "$terminal_meta" | jq -e '.labels["herdr.space"] | length > 0' >/dev/null; then
   "$hc" label "$HC_TERMINAL_ID" "herdr.space=$space" >/dev/null
 fi
@@ -167,8 +197,6 @@ executable=$(jq -r --arg t "$tool" '.tools[$t].executable // empty' "$config")
 if [ "${1:-}" = --herdr-model ]; then
   [ "$#" -ge 2 ] || { printf '%s\n' 'A model identifier is required.' >&2; exit 2; }
   model=$2
-  case "$model" in ''|-*|*[[:space:][:cntrl:]]*) printf '%s\n' 'Invalid model identifier.' >&2; exit 2;; esac
-  [ "${#model}" -le 512 ] || { printf '%s\n' 'Model identifier is too long.' >&2; exit 2; }
   shift 2
   "$hc" label "$HC_TERMINAL_ID" "agent.model=$model" >/dev/null
   if [ "$tool" = opencode ]; then

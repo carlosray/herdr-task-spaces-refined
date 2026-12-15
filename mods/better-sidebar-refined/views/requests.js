@@ -3,11 +3,11 @@ import { h_flex, v_flex } from "gpui-base";
 import { checking, exec, machines, panes, run, setShared, shared, spaces, theme, window } from "herdr";
 import { PRStatusObserver, prAppearance } from "../git/pr-status.js";
 import { fetchGitLabDetails } from "../git/gitlab-mrs.js";
-import { REQUESTS, REQUEST_FILTER, REQUEST_REFRESH, checkStatus, requestPlaces, requestSnapshot } from "../git/requests-index.js";
+import { REQUESTS, REQUEST_FILTER, REQUEST_REFRESH, checkStatus, requestPlaces, requestSnapshot, requestMatchesFilter } from "../git/requests-index.js";
 import { Icon, IconButton, Menu, MenuOption, SpaceAvatar, TEXT } from "./ui.js";
-import { requestSpaceTree } from "./tree-model.js";
+import { requestSpaceTree, flatCheckoutGroups } from "./tree-model.js";
 
-import { HEIGHT, RADIUS, SPACE, cardHeader } from "../ui-kit.js";
+import { HEIGHT, RADIUS, SPACE, panelSurface, cardHeader } from "../ui-kit.js";
 
 const PAGE_SIZE = 32;
 const requestId = pr => `${pr.provider === "gitlab" ? "!" : "#"}${pr.number}`;
@@ -31,7 +31,7 @@ export class RequestService {
     const force = requested !== this.requested && !this.observer.busy;
     if (force) this.requested = requested;
     this.spaceList = spaces();
-    this.places = requestPlaces(this.spaceList, panes(), machines());
+    this.places = requestPlaces(this.spaceList, panes(), machines(), shared('task-spaces.hosts')??{});
     if (force || window().active) this.observer.refresh(this.places, cx, force);
     this.publish();
   }
@@ -139,9 +139,19 @@ export class Requests {
       .child(state);
   }
 
+  openReference(ref) {
+    if(!ref.folder){run('space.select',{id:ref.id});return;}
+    const list=spaces(),allPanes=panes(),space=list.find(s=>s.id===ref.space);
+    const group=space&&flatCheckoutGroups(space,shared('task-spaces.hosts')??{},allPanes,[]).find(g=>g.id===ref.id);
+    const pane=group?.panes.find(p=>p.focused)||group?.panes[0];
+    if(pane?.pane)run('pane.focus',{pane:pane.pane});
+    else if(space)run('space.select',{id:space.id});
+  }
+
   row(pr, active, t, filter) {
-    const first = pr.spaces.find(space => space.id === filter) ?? pr.spaces[0];
-    const reference = first ? spaceName(first) + (pr.spaces.length > 1 ? ` +${pr.spaces.length - 1}` : "") : "";
+    const refs=pr.places?.length?pr.places:pr.spaces;
+    const first = refs.find(space => space.id === filter) ?? refs[0];
+    const reference = first ? spaceName(first) + (refs.length > 1 ? ` +${refs.length - 1}` : "") : "";
     return h_flex().id(`mr-row-${pr.url}`).h(HEIGHT.rowTwo).px(SPACE.row).gap(SPACE.icon).flex_none().min_w(0).items_center().rounded(RADIUS.control)
       .when(active, el => el.bg(t.selected))
       .when(!active, el => el.hover(style => style.bg(t.hover))).cursor_pointer()
@@ -151,8 +161,8 @@ export class Requests {
         .child(h_flex().gap(2).min_w(0).items_center()
           .child(div().flex_1().min_w(0).truncate().text_size(TEXT.caption).text_color(t.muted)
             .tooltip(`${pr.repository} ${requestId(pr)}`).child(`${requestId(pr)} · ${pr.repository}`))
-          .when(Boolean(first), el => el.child(linkButton(`mr-ref-${pr.url}`, reference, () => run("space.select", { id: first.id }))
-            .h(18).px(3).max_w(142).tooltip(pr.spaces.map(spaceName).join("\n"))))))
+          .when(Boolean(first), el => el.child(linkButton(`mr-ref-${pr.url}`, reference, () => this.openReference(first))
+            .h(18).px(3).max_w(142).tooltip(refs.map(spaceName).join("\n"))))))
       .child(this.status(pr, t))
       .child(IconButton({ id: `mr-link-${pr.url}`, icon: "external-link", iconSize: 13, muted: true, t,
         label: `Open ${requestId(pr)} in ${providerName(pr)}`, onClick: cx => cx.open_url(pr.url) }));
@@ -190,8 +200,8 @@ export class Requests {
         .children(lines.map(([name, value]) => row(name, div().min_w(0).flex_1().min_h(24).py(4)
           .text_size(TEXT.small).whitespace_normal().child(value))))
         .when(pr.spaces.length > 0, el => el.child(row(pr.spaces.length === 1 ? "Space" : "Spaces",
-          v_flex().min_w(0).flex_1().children(pr.spaces.map(space => linkButton(
-            `mr-space-${space.id}`, spaceName(space), () => run("space.select", { id: space.id }),
+          v_flex().min_w(0).flex_1().children((pr.places?.length?pr.places:pr.spaces).map(space => linkButton(
+            `mr-space-${space.id}`, spaceName(space), () => this.openReference(space),
             h_flex().gap(5).items_center().min_w(0).child(Icon("branch", 12))
               .child(div().min_w(0).truncate().child(spaceName(space)))
           ).px(0)))))))
@@ -201,13 +211,13 @@ export class Requests {
 
   render() {
     const t = theme(), index = shared(REQUESTS), id = shared(REQUEST_FILTER) ?? null;
-    const choices = requestSpaceTree(index?.spaces ?? [], shared("task-spaces.hosts") ?? {});
+    const choices = requestSpaceTree(index?.spaces ?? [], shared("task-spaces.hosts") ?? {}, index?.checkoutGroups ?? []);
     const selectedSpace = choices.find(space => space.id === id);
-    const selectedIds = selectedSpace ? new Set(selectedSpace.spaceIds) : null;
+    const selectedIds = selectedSpace ? new Set(selectedSpace.checkout?[selectedSpace.id]:selectedSpace.spaceIds) : null;
     if (this.lastFilter !== id) {
       this.lastFilter = id; this.selected = null; this.cursor = null; this.page = 0;
     }
-    const rows = (index?.requests ?? []).filter(pr => !selectedIds || pr.spaces.some(space => selectedIds.has(space.id)));
+    const rows = (index?.requests ?? []).filter(pr => requestMatchesFilter(pr,selectedSpace));
     const pageCount = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
     this.page = Math.min(this.page, pageCount - 1);
     const pageRows = rows.slice(this.page * PAGE_SIZE, (this.page + 1) * PAGE_SIZE);
@@ -216,8 +226,7 @@ export class Requests {
     const inScope = set => set?.some(space => !selectedIds || selectedIds.has(space));
     const loading = !index || inScope(index.loading);
     const unavailable = inScope(index?.unavailable);
-    const root = v_flex().id("merge-requests").size_full().min_h(0).rounded(10).overflow_hidden()
-      .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(TEXT.body).track_focus(this.focus)
+    const root = panelSurface(v_flex().id("merge-requests"),t).track_focus(this.focus)
       .on_key_down((event, cx) => {
         if (detail && event.key === "escape") { this.selected = null; cx.notify(); cx.stop_propagation(); return; }
         if (detail || this.filterOpen || !pageRows.length) return;

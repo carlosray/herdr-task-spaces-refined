@@ -31,6 +31,7 @@ export default class WorktreeClose extends View {
       this.continueClose(cx);
       return;
     }
+    if (!this.settings && !this.setup && this.forwardManagedClose()) return;
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (this.settings && !this.repo) this.resolveSettings(cx);
@@ -80,20 +81,49 @@ export default class WorktreeClose extends View {
   }
 
   async call(args, timeout = 90000) {
-    const reply = await exec("herdr-task", args, { on: this.machine, timeout });
+    let reply;
+    try { reply = await exec("herdr-task", args, { on: this.machine, timeout }); }
+    catch (error) { throw Object.assign(new Error(String(error.message ?? error)), { transport: true }); }
     let data;
     try { data = JSON.parse(reply.stdout); }
-    catch { throw new Error("The host did not return a Task Spaces result. Check the host setup."); }
-    if (reply.code && !data.waiting) throw new Error(data.error || "The worktree operation failed.");
+    catch { throw Object.assign(new Error(reply.stderr?.trim() || "Waiting for a reply from the host."),
+      { transport: !reply.stderr?.includes("invalid choice") }); }
+    if (reply.code || data.error) throw new Error(data.error || "The worktree operation failed.");
     return data;
+  }
+
+  async worktreeJob(args, cx) {
+    const request = ["worktree-job", "--args", JSON.stringify(args)];
+    let start = true, interrupted = 0;
+    for (;;) {
+      try {
+        const result = await this.call(start ? [...request, "--retry"] : request, 10000);
+        if (!result.working) return result;
+        start = false;
+        interrupted = 0;
+      } catch (error) {
+        if (!error.transport || ++interrupted >= 12) throw error;
+      }
+      await new Promise(resolve => cx.timer.after(1000, () => resolve()));
+    }
   }
 
   target() {
     return spaces().find((row) => row.id === this.p.space);
   }
 
+  forwardManagedClose() {
+    if (this.nativeClose) return true;
+    const claims = shared("task-spaces.hosts")?.[this.machine || "local"]?.checkouts;
+    if (!Object.values(claims ?? {}).some((row) => row.space === this.id && row.pool_lease)) return false;
+    this.nativeClose = true;
+    closeOverlay(this.p.overlay);
+    if (!this.closed && this.target()) run("space.close", { id: this.p.space });
+    return true;
+  }
+
   confirm(cx) {
-    if (this.busy || this.closed) return;
+    if (this.busy || this.closed || this.forwardManagedClose()) return;
     const target = this.target();
     if (!target || signature(target) !== this.expected) {
       this.error = "The tabs changed. Reopen Close Space to review the current tabs.";
@@ -115,7 +145,7 @@ export default class WorktreeClose extends View {
   }
 
   continueClose(cx) {
-    if (this.busy) return;
+    if (this.busy || this.forwardManagedClose()) return;
     this.busy = true;
     this.error = "";
     this.detail = this.closed ? "Finishing the Git operation…" : "Checking worktree and sessions…";
@@ -123,9 +153,10 @@ export default class WorktreeClose extends View {
     cx.spawn(async (cx) => {
       try {
         if (!this.closed) {
-          await this.call(["prepare-close-worktree", "--space", this.id, "--folder", this.folder,
+          await this.worktreeJob(["prepare-close-worktree", "--space", this.id, "--folder", this.folder,
             "--request-id", this.request, "--action", this.choice, "--branch=" + this.p.branch,
-            "--command=" + this.p.command]);
+            "--command=" + this.p.command], cx);
+          if (this.forwardManagedClose()) return;
           const current = this.target();
           if (!current || signature(current) !== this.expected) {
             await this.call(["cancel-close-worktree", "--space", this.id, "--request-id", this.request]);
@@ -146,25 +177,12 @@ export default class WorktreeClose extends View {
     });
   }
 
-  async finish(cx, attempts = 18) {
-    try {
-      const result = await this.call(["finish-close-worktree", "--space", this.id, "--request-id", this.request]);
-      if (!result.waiting) {
-        const name = this.folder.split("/").at(-1);
-        notify({ title: this.choice === "return" ? "Worktree returned to pool" : "Worktree removed",
-          body: result.branch ? `${name} · ${result.branch}` : name, level: "success" });
-        return closeOverlay(this.p.overlay);
-      }
-      if (attempts) {
-        cx.timer.after(350, (cx) => cx.spawn(async (cx) => this.finish(cx, attempts - 1)));
-        return;
-      }
-      this.error = "The checkout is still in use. Resolve the active terminal, then retry.";
-    } catch (err) {
-      this.error = String(err.message ?? err);
-    }
-    this.busy = false;
-    cx.notify();
+  async finish(cx) {
+    const result = await this.worktreeJob(["finish-close-worktree", "--space", this.id, "--request-id", this.request], cx);
+    const name = this.folder.split("/").at(-1);
+    notify({ title: this.choice === "return" ? "Worktree returned to pool" : "Worktree removed",
+      body: result.branch ? `${name} · ${result.branch}` : name, level: "success" });
+    closeOverlay(this.p.overlay);
   }
 
   cancelPending(cx) {
@@ -183,6 +201,7 @@ export default class WorktreeClose extends View {
   }
 
   render() {
+    if (this.nativeClose) return div();
     const t = theme();
     if (this.progress) {
       const title = this.choice === "return" ? "Returning worktree to pool" : "Removing worktree";

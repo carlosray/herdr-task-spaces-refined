@@ -5,5 +5,6 @@
     "kind": "dialog",
     "width": 640,
     "height": 480
-  }
+  },
+  "title": "Find session"
 }

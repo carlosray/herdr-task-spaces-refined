@@ -2,7 +2,7 @@
   "$schema": "./mod.schema.json",
   "version": "0.1.0",
   "place": "none",
-  "title": "Better Config",
+  "title": "Settings",
   "overlay": {
     "kind": "dialog",
     "width": 860,

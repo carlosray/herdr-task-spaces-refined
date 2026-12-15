@@ -1,11 +1,21 @@
 // Persistent automation input, independent of rendering or hosting requests.
 export const SUPPORTED_AUTOMATION_AGENTS = ["codex", "claude", "nclaude", "pi", "opencode", "copilot"];
+export function automationSpaceName(entry) {
+  return entry.workspace === "existing" ? entry.workspace_name?.trim() || entry.name : null;
+}
+
 export function automationSpace(entry, all) {
   const machine = entry.machine || null;
   const id = machine && entry.workspace_id ? `${machine}/${entry.workspace_id}` : entry.workspace_id;
-  return all.find(s => id && s.id === id && (s.machine || null) === machine)
-    ?? all.find(s => (s.machine || null) === machine && s.folder === entry.repo)
-    ?? null;
+  const targets = all.filter(s => (s.machine || null) === machine);
+  const exact = targets.find(s => id && s.id === id);
+  if (exact) return exact;
+  const name = automationSpaceName(entry);
+  if (!name) return targets.find(s => s.folder === entry.repo) ?? null;
+  const named = targets.filter(s => s.name === name);
+  if (named.length === 1) return named[0];
+  const inFolder = named.filter(s => s.folder === entry.repo);
+  return inFolder.length === 1 ? inFolder[0] : null;
 }
 
 export function automationInput(fields, selection) {
@@ -21,7 +31,7 @@ export function automationInput(fields, selection) {
   if (!Number.isInteger(timeout) || timeout < 1) throw Error("Timeout must be a positive number of minutes.");
   return {
     name: fields.name.trim(), manual: Boolean(fields.manual), cron: fields.manual ? "" : fields.cron.trim(),
-    disabled: Boolean(fields.disabled), workspace: "existing", workspace_id: id, machine,
+    disabled: Boolean(fields.disabled), workspace: "existing", workspace_id: id, workspace_name: selection.space.name || "", machine,
     repo: selection.folder, agent: selection.agent.key, model: selection.model || "",
     prompt: fields.prompt, timeout_minutes: timeout, close_workspace: "never", template: "", workflow: "",
   };

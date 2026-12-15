@@ -1,4 +1,5 @@
 // What a toolbar button does: run a command, or show and hide a panel.
+import { rememberPanel } from "../zen.js";
 import { layout, run } from "herdr";
 
 export function find(node, id) {
@@ -41,6 +42,7 @@ function togglePanel(action) {
   const stack = find(root, action.stack);
   if (!panel || !stack?.children?.some((child) => child.id === action.target))
     throw Error("Panel action references a missing container, stack, or child");
+  rememberPanel(isActive(action,root) ? null : action.target);
   if (isActive(action, root)) return run("layout.hide", { id: action.container });
   run("layout.select", { stack: action.stack, child: action.target });
   return run("layout.show", { id: action.container });
@@ -52,5 +54,5 @@ export function execute(action) {
     if (typeof action.name !== "string" || !action.name) throw Error("Command name is required");
     return run(action.name, action.args ?? {});
   }
-  throw Error(`Unknown Better Tabs action type: ${action?.type}`);
+  throw Error(`Unknown workspace action type: ${action?.type}`);
 }

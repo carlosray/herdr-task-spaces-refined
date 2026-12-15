@@ -49,7 +49,7 @@ def move(api, source, target, tab, terminal, dry_run=False):
     original=api.get(terminal)
     if original.get('state')!='live':raise MoveError('Session is no longer live')
     state=api.state()
-    if state.get('version')!=1:raise MoveError('Task registry unavailable; update herdr-task')
+    if state.get('version') not in (1, 2, 3):raise MoveError('Task registry unavailable; update herdr-task')
     claim=next((r for r in state.get('checkouts',{}).values() if r.get('space')==target),None)
     task=state.get('tasks',{}).get(target)
     alias_owner=next((r for r in state.get('tasks',{}).values() if r.get('main_space',{}).get('space')==target),None)
@@ -64,7 +64,8 @@ def move(api, source, target, tab, terminal, dry_run=False):
     target_task=(claim or {}).get('task') or (alias_owner or {}).get('id') or target
     physical=api.checkout(actual)
     claimed=False
-    for c in state.get('checkouts',{}).values():
+    claims = (*state.get('checkouts', {}).values(), *state.get('flat_leases', {}).values())
+    for c in claims:
         same_checkout=physical and (c.get('gitdir')==physical['gitdir'] or c.get('folder')==physical['folder'])
         # A nested Git repository still sits inside its enclosing checkout.
         folder=c.get('folder','').rstrip('/')

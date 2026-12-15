@@ -60,14 +60,15 @@ func TestHCProvisionRoutesRemoteExistingSpace(t *testing.T) {
 	}
 }
 
-func TestExistingSpaceCannotBeSilentlyRecreatedAfterClosing(t *testing.T) {
+func TestClosedSpaceIsRecreatedAndUsedForTheRun(t *testing.T) {
 	f := &fakeHC{missingSpace: true}
 	a := hcAutomation()
 	a.Workspace = config.WorkspaceExisting
 	a.WorkspaceID = "sp-closed"
-	_, err := newHCTest(f).Provision(a)
-	if err == nil || !strings.Contains(err.Error(), "no longer exists") || f.argv != nil {
-		t.Fatalf("closed Space was launched: err=%v argv=%q", err, f.argv)
+	a.WorkspaceName = "Dashboard"
+	session, err := newHCTest(f).Provision(a)
+	if err != nil || session.WorkspaceID == a.WorkspaceID || session.WorkspaceID != f.labels["herdr.space"] || f.spaceName != "Dashboard" {
+		t.Fatalf("wrong replacement Space: session=%+v labels=%v name=%q err=%v", session, f.labels, f.spaceName, err)
 	}
 }
 

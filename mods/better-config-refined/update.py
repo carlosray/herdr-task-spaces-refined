@@ -102,6 +102,33 @@ def unpack_bundle(bundle, destination):
     raise UpdateError("The installer bundle does not contain Task Spaces Refined.")
 
 
+def check_layout_upgrade(app_home, incoming):
+    # Local code merges do not include layout JSON. Mixing the old panel tree
+    # with the new modules would restore dead buttons and break panel memory.
+    relative = Path("layouts/task-spaces-refined.json")
+    for name in ("glass", "islands"):
+        style = Path(f"layouts/task-spaces-{name}.json")
+        if (app_home / style).is_file() and not (incoming / style).is_file():
+            raise UpdateError(f"This release does not support {name.title()}. Your workspace is unchanged.")
+    current = app_home / relative
+    if not current.is_file():
+        return
+
+    def panel_ids(path):
+        pending = [json.loads(path.read_text())]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, dict):
+                if node.get("id") == "panel-body":
+                    return {child.get("id") for child in node.get("children", [])}
+                pending.extend(node.get("children", []))
+        return set()
+
+    retired = {"files", "changes"}
+    if panel_ids(current) == {"merge-requests", "automations"} and panel_ids(incoming / relative) & retired:
+        raise UpdateError("This release uses the previous sidebar. Your layout is unchanged. Check again with the next release.")
+
+
 def write_status(data, state, message):
     with tempfile.NamedTemporaryFile(dir=data, mode="w", delete=False) as stream:
         pending = Path(stream.name)
@@ -132,6 +159,8 @@ def update(app_home):
                     write_status(data, "done", "Task Spaces Refined is up to date.")
                     return
                 installer = unpack_bundle(bundle, root / "release")
+                if "--keep-local-code" in installation["flags"]:
+                    check_layout_upgrade(app_home, installer.parent)
                 write_status(data, "working", f"Installing {tag}…")
                 env = {**os.environ, "HERDR_APP_HOME": str(app_home)}
                 with (data / "task-spaces-refined-update.log").open("w") as log:

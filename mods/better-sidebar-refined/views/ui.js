@@ -1,10 +1,15 @@
+import { workspaceStyle } from "../ui-kit.js";
 // The design kit: Herdr's own conventions, measured from its shipped mods, as
 // tokens and small components. UI only: values in, callbacks out, no Git or
 // Herdr commands. Components return ordinary elements, so callers can chain.
+import * as herdr from "herdr";
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Popover, Scrollbar } from "gpui-base";
 import { theme, shared, setShared } from "herdr";
 import { DIRECTORY_TINTS, directoryColorKey, directoryTone } from "./session-hub/row.js";
+
+import { ATTENTION_PREFS, displayStatus } from "./attention-policy.js";
+import { resolveHostMark, HOST_MARKS, HOST_MARK_CHOICES, hostMarkIcon, hostLabel } from "../host-icons.js";
 
 // Plain px: Herdr scales a mod's sizes by zoom itself.
 export const TEXT = {
@@ -20,6 +25,73 @@ const RADIUS = { small: 4, control: 6, row: 7 };
 export const SIZE = { group: 30, menu: 31, row: 28, icon: 26, iconSmall: 20 };
 export const ROW_END = { padding: 8, cardInset: 4, gap: 5, status: 20, time: 26 };
 export const REVEAL_CURRENT = "better-sidebar.reveal-current";
+export const SIDEBAR_ICON_SLOT = 18;
+const DISCLOSURE_INSET = 12 + ROW_END.gap;
+export const SIDEBAR_TITLE_INSET = DISCLOSURE_INSET + SIDEBAR_ICON_SLOT + ROW_END.gap;
+
+function spaceMark(machine) {
+  return resolveHostMark(shared(HOST_MARKS), machine);
+}
+
+export function hasSpaceMarker(machine) {
+  return spaceMark(machine) !== "none";
+}
+
+export function spaceTitleInset(machine) {
+  return hasSpaceMarker(machine) ? SIDEBAR_TITLE_INSET : DISCLOSURE_INSET;
+}
+
+export function taskSeparation() {
+  const mode = shared('better-sidebar.appearance') ?? 'guides';
+  return ['islands', 'dividers', 'spaced', 'guides'].includes(mode) ? mode : 'classic';
+}
+
+export function sessionHighlight() {
+  const mode = shared('better-sidebar.session-highlight') ?? 'bar';
+  return ['outline', 'bar', 'underline'].includes(mode) ? mode : 'fill';
+}
+
+export function highlightSession(row, t, mode, fill = t.selected) {
+  switch (mode) {
+    case 'outline':
+      return row.relative().child(div().absolute().inset_0().rounded(6).border_1().border_color(t.accent));
+    case 'bar':
+      const style = workspaceStyle();
+      if (style.glass) return row.rounded(12).bg(t.accent.slice(0,7)+"35").shadow_sm();
+      if (style.islands) return row.bg(t.accent.slice(0,7)+"20").rounded(7).relative()
+        .child(div().absolute().left(0).top(7).bottom(7).w(3).rounded(1).bg(t.accent));
+      return row.relative().child(div().absolute().left(0).top(7).bottom(7).w(2).rounded(1).bg(t.accent));
+    case 'underline':
+      return row.relative().child(div().absolute().left(ROW_END.padding + SIDEBAR_ICON_SLOT + ROW_END.gap)
+        .right(ROW_END.padding).bottom(0).h(1).bg(t.accent));
+    default:
+      return row.bg(fill);
+  }
+}
+
+export function sidebarIndent(depth, checkout) {
+  return checkout ? depth * 12 : (depth - 1) * 12 + DISCLOSURE_INSET;
+}
+
+export function spaceChild(row, inset, style, t, hovered = false, glyph = false) {
+  const indented = style === "indent" || style === "line";
+  return h_flex().pl(inset + (indented ? 12 : 0))
+    .when(style === "line", el => el.relative().child(div().absolute()
+      .left(glyph ? 17 : 14).top(0).bottom(0).w(1).bg(t.foreground).opacity(hovered ? .18 : .12)))
+    .child(row.flex_1().min_w(0));
+}
+
+export function sidebarIcon(icon) {
+  return h_flex().size(SIDEBAR_ICON_SLOT).flex_none().items_center().justify_center().child(icon);
+}
+
+export function onActivateKey(action) {
+  return (event,cx)=>{
+    if(event.is_held||(event.key!=='enter'&&event.key!=='space'))return;
+    cx.stop_propagation();
+    action(event,cx);
+  };
+}
 
 export function SidebarScroll(id, content) {
   return v_flex().relative().flex_1().min_h(0)
@@ -30,17 +102,21 @@ export function SidebarScroll(id, content) {
 export const Icon = (name, size = 14) =>
   svg(`mods/better-sidebar-refined/icons/${name}.svg`).size(size).flex_none();
 
-const AVATAR_COLORS = {
-  ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def",
-  ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a",
-};
+const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
 
-export function SpaceAvatar(space, t, colors) {
-  const color = colors?.[space.id] ?? "ansi6";
-  const fill = color.startsWith("#") ? color : (AVATAR_COLORS[color] ?? t[color]);
-  return h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center()
-    .text_size(TEXT.avatar).font_bold().text_color("#ffffff")
-    .child([...space.name][0]?.toUpperCase() ?? "?");
+export function SpaceAvatar(space, t, colors, rail = false) {
+  return renderSpaceMark(space, t, colors, rail).tooltip(hostLabel(space.machine));
+}
+
+function renderSpaceMark(space, t, colors, rail) {
+  const mode = spaceMark(space.machine);
+  if (mode === "none" && !rail) return div().size(0).flex_none();
+  const icon = hostMarkIcon(mode, space.machine);
+  if (icon) return sidebarIcon(svg(icon).size(14).flex_none().text_color(t.muted));
+  const name = space.name.trimStart();
+  return h_flex().size(SIDEBAR_ICON_SLOT).flex_none().rounded(5).bg(t.raised).items_center().justify_center()
+    .text_size(TEXT.avatar).font_bold().text_color(t.foreground)
+    .child(name.match(EMOJI)?.[0] ?? [...name][0]?.toUpperCase() ?? "?");
 }
 
 export function Badge(text, t = theme()) {
@@ -79,6 +155,11 @@ export function IconButton({ id, icon, label, onClick, iconSize = 15, muted = fa
         }),
     )
     .child(Icon(icon, iconSize));
+}
+
+// Row controls sit on top of a row that can already have a hover or selection fill.
+export function rowControlHover(style, t) {
+  return style.bg(t.foreground + "20").text_color(t.foreground);
 }
 
 // A section heading in a list. Its chevron and click fold the section.
@@ -220,6 +301,8 @@ export function attentionRows(list,current,terminalList) {
     const terminal=terminalList.find(t=>t.address===address),identity=terminal?.labels?.['native.session']??terminal?.created_ms??null;
     if(terminal&&(terminal.state!=='live'||(mark.native!=null&&identity!==mark.native))){delete next[address];changed=true;}
   }
+  const terminalsByAddress = new Map(terminalList?.map(t => [t.address, t]));
+  const preference = shared(ATTENTION_PREFS) ?? {};
   const rows=list.map(a=>{
     let mark=next[a.address];if(!mark)return a;
     if(a.status!=='idle'){delete next[a.address];changed=true;return a;}
@@ -228,5 +311,8 @@ export function attentionRows(list,current,terminalList) {
     return ['idle','done'].includes(a.status)?{...a,status:'done',manualUnread:true}:a;
   });
   if(changed)setShared('better-sidebar.unread',next);
-  return rows;
+  return rows.map(a => {
+    const status = displayStatus(a.status, terminalsByAddress.get(a.address), preference);
+    return status === a.status ? a : {...a, status, manualUnread: false};
+  });
 }

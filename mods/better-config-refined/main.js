@@ -1,108 +1,45 @@
-// Better Config: every installed mod's settings in one dialog, drawn like
-// Herdr's own Settings. Values stay in each mod's mod.json `settings` block,
-// where the mod (and any helper beside it) already reads them, and Herdr
-// reloads a mod when that file is saved. A copy of what the person changed is
-// kept in ~/.config/herdr-mods/better-config-refined/, outside every mod, so values an
-// update wiped can be put back.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, InputState, Input, Select, Popup, Checkbox } from "gpui-base";
-import { appHome, home, exec, readTextFile, writeTextFile, theme, props, closeOverlay, run } from "herdr";
-import {
-  fieldsOf,
-  preferRefined,
-  getPath,
-  problemWith,
-  parseInput,
-  showValue,
-  isChanged,
-  changedValues,
-  lostValues,
-  editManifest,
-  equal,
-} from "./model.js";
+import { v_flex, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
+import { appHome, exec, readTextFile, theme, props, closeOverlay, run, shared, setShared, settings, machines, layouts } from "herdr";
+import { TYPE, HEIGHT, RADIUS, SPACE, controlState, STYLES, workspaceStyle } from "./ui-kit.js";
+import { resolveHostMark, HOST_MARKS, HOST_MARK_CHOICES, hostLabel, hostMarkIcon } from "./host-icons.js";
 
 const I = (name) => `mods/better-config-refined/icons/${name}.svg`;
 const POLL_MS = 3000;
 const UPDATE_SECTION = ":layout";
+const NOTIFICATIONS_SECTION = ":notifications";
+const SIDEBAR_SECTION = ':sidebar';
+const ATTENTION_PREFS = 'task-spaces.attention';
 const UPDATE_FILE = "task-spaces-refined-update.json";
 const INSTALL_FILE = "task-spaces-refined-install.json";
 
 export default class BetterConfig extends View {
   init(_props, cx) {
-    this.mods = [];
-    this.loaded = false;
-    this.section = UPDATE_SECTION;
-    this.inputs = {}; // "mod:key" → { state, focused }
-    this.unticked = new Set();
-    this.notes = {}; // "mod:key" → why the typed value wasn't saved
+    this.section = SIDEBAR_SECTION;
     this.handle = cx.focus_handle();
     this.handle.focus();
     this.menuFocus = cx.focus_handle();
-    this.triggerFocus = cx.focus_handle();
-    this.openMenu = null; // the dropdown that's open
+    this.triggerFocus = new Map();
+    this.ensureHostFocus = cx=>{
+      for (const key of ["local",...machines().map(m=>m.name).filter(Boolean)])
+        if (!this.triggerFocus.has(key)) this.triggerFocus.set(key,cx.focus_handle());
+    };
+    this.ensureHostFocus(cx);
+    this.openMenu = null;
     this.menuIndex = 0;
+    this.menuScroll = ScrollHandle.new();
+    this.styleFocus = STYLES.map(() => cx.focus_handle());
     cx.spawn(async (cx) => {
-      await Promise.all([this.load(), this.loadUpdateState()]);
+      await this.loadUpdateState();
       cx.notify();
     });
-    // Picks up edits made by hand, or by an update, while the dialog is open.
-    cx.timer.every(POLL_MS, (cx) =>
-      cx.spawn(async (cx) => {
-        const changes = await Promise.all([this.load(), this.loadUpdateState()]);
-        if (changes.some(Boolean)) cx.notify();
-      }),
-    );
-  }
-
-  keptFolder() {
-    return `${home()}/.config/herdr-mods/better-config`;
-  }
-
-  // Every installed mod with settings: described by its mod.schema.json, or set in its mod.json. Returns whether anything changed.
-  async load() {
-    const listing = await exec("/bin/sh", ["-c", 'cd "$1" && ls -d */ 2>/dev/null', "sh", `${appHome()}/mods`]);
-    const names = listing.stdout.split("\n").map((n) => n.replace(/\/$/, "")).filter(Boolean);
-    let mods = [];
-    for (const name of names) {
-      const path = `${appHome()}/mods/${name}/mod.json`;
-      const raw = await readTextFile(path);
-      if (raw === null) continue;
-      let manifest = null;
-      let error = null;
-      try {
-        manifest = JSON.parse(raw);
-      } catch (e) {
-        error = `mod.json isn't valid JSON, so nothing here can be changed until it's fixed: ${e.message}`;
-      }
-      let schema = null;
-      try {
-        schema = JSON.parse((await readTextFile(`${appHome()}/mods/${name}/mod.schema.json`)) ?? "null");
-      } catch {}
-      const fields = fieldsOf(schema, manifest?.settings);
-      if (manifest && !fields.length) continue;
-      if (!manifest && !schema?.properties?.settings && !/"settings"/.test(raw)) continue;
-      const keptPath = `${this.keptFolder()}/${name}.json`;
-      const keptRaw = await readTextFile(keptPath);
-      let kept = null;
-      try {
-        kept = keptRaw ? JSON.parse(keptRaw) : null;
-      } catch {}
-      const mod = { name, path, raw, manifest, schema, fields, error, keptPath, keptRaw, kept, lost: {} };
-      if (manifest) {
-        mod.lost = lostValues(kept, fields, manifest);
-        // Nothing lost: the copy follows the file, including edits made by hand.
-        if (!Object.keys(mod.lost).length) await this.keep(mod);
-      }
-      mods.push(mod);
-    }
-    mods = preferRefined(mods);
-    mods.sort((a, b) => this.titleOf(a).localeCompare(this.titleOf(b)));
-    const before = JSON.stringify(this.mods.map((m) => [m.name, m.raw, m.keptRaw]));
-    this.mods = mods;
-    this.loaded = true;
-    if (this.section !== UPDATE_SECTION && !mods.some((m) => m.name === this.section)) this.section = UPDATE_SECTION;
-    this.makeInputs();
-    return before !== JSON.stringify(mods.map((m) => [m.name, m.raw, m.keptRaw]));
+    cx.timer.every(POLL_MS, cx=> {
+      const count=this.triggerFocus.size;
+      this.ensureHostFocus(cx);
+      if(count!==this.triggerFocus.size)cx.notify();
+      if (this.section===UPDATE_SECTION || this.updateState?.state==="working")
+        cx.spawn(async cx=>{ if (await this.loadUpdateState()) cx.notify(); });
+    });
   }
 
   async loadUpdateState() {
@@ -110,15 +47,18 @@ export default class BetterConfig extends View {
       try { return JSON.parse(await readTextFile(`${appHome()}/data/${file}`) ?? "null"); }
       catch { return null; }
     };
-    const old = JSON.stringify([this.installation, this.updateState]);
-    const [installation, state] = await Promise.all([read(INSTALL_FILE), read(UPDATE_FILE)]);
+    const old = JSON.stringify([this.installation, this.updateState, this.defaultSounds]);
+    const [installation, state, attention] = await Promise.all([
+      read(INSTALL_FILE), read(UPDATE_FILE), read('task-spaces-refined-attention.json'),
+    ]);
+    this.defaultSounds = attention?.sounds !== false;
     this.installation = installation;
     if (state?.state === "working" && Date.now() - state.at > 20 * 60 * 1000) {
       this.updateState = { state: "error", message: "The update was interrupted. Try again." };
     } else if (state && (!this.updateState?.at || state.at >= this.updateState.at)) {
       this.updateState = state;
     }
-    return old !== JSON.stringify([this.installation, this.updateState]);
+    return old !== JSON.stringify([this.installation, this.updateState, this.defaultSounds]);
   }
 
   startUpdate(cx) {
@@ -144,7 +84,7 @@ export default class BetterConfig extends View {
   updatePage(t) {
     const busy = this.updateStarting || this.updateState?.state === "working";
     return v_flex().gap(12)
-      .child(div().text_size(18).font_semibold().text_color(t.foreground).child("Layout updates"))
+      .child(div().text_size(TYPE.title).font_semibold().text_color(t.foreground).child("Layout updates"))
       .child(div().text_size(13).text_color(t.muted).child(this.installation
         ? `Installed version: ${this.installation.release ?? "source install"}`
         : "Install Task Spaces Refined with its release installer once to enable updates."))
@@ -158,78 +98,119 @@ export default class BetterConfig extends View {
         .text_color(this.updateState.state === "error" ? t.ansi1 : t.muted).child(this.updateState.message)));
   }
 
-  titleOf(mod) {
-    return mod.manifest?.title ?? mod.name;
+  stylePicker(t) {
+    const current = workspaceStyle();
+    const available = layouts();
+    const expanded = !!shared("refined.zen");
+    const choose = style => {
+      if (expanded || current.id === style.id || !available.includes(style.id)) return;
+      this.close();
+      run("layout.switch", {name: style.id});
+    };
+    return v_flex().gap(6)
+      .child(h_flex().items_center().gap(12)
+        .child(div().flex_1().font_medium().child("Workspace style"))
+        .child(h_flex().p(3).gap(2).bg(t.chrome).rounded(11)
+          .children(STYLES.map((style,i) => {
+            const selected = current.id === style.id;
+            const disabled = !available.includes(style.id) || expanded;
+            const row = h_flex().id("style-"+style.name).px(12).h(27).rounded(8).items_center()
+              .text_size(TYPE.control).text_color(selected ? t.foreground : t.muted)
+              .accessibility_label(style.name).aria_selected(selected)
+              .when(selected, el=>el.bg(t.selected).font_medium())
+              .child(style.name);
+            if (disabled) return row.opacity(.6).tooltip(expanded ? "Restore the workspace first" : "Layout is missing");
+            return row.track_focus(this.styleFocus[i]).tab_index(0).cursor_pointer()
+              .focus(s=>s.border_1().border_color(t.accent))
+              .when(!selected, el=>el.hover(s=>s.bg(t.hover)))
+              .on_click(()=>choose(style))
+              .on_key_down((e,cx)=>{
+                if (!e.is_held && ["enter","space"].includes(e.key)) {cx.stop_propagation();choose(style);}
+              });
+          }))))
+      .child(this.note(t,expanded ? "Restore the workspace with ⌥⌘Z to change styles."
+        : "Each style remembers its own theme and panel sizes."));
   }
 
-  // Writes the copy of this mod's changed values, when it differs.
-  async keep(mod) {
-    const next = { version: mod.manifest.version ?? null, values: changedValues(mod.fields, mod.manifest.settings) };
-    if (mod.kept && equal(mod.kept, next)) return;
-    const text = `${JSON.stringify(next, null, 2)}\n`;
-    try {
-      if (mod.keptRaw === null) await exec("mkdir", ["-p", this.keptFolder()]);
-      await writeTextFile(mod.keptPath, text, mod.keptRaw);
-      mod.kept = next;
-      mod.keptRaw = text;
-    } catch {}
+  sidebarPage(t) {
+    const hostMarks = shared(HOST_MARKS) ?? {};
+    const visible = shared("refined.showSessionTabs") !== false;
+    const sync = shared("refined.syncSessionTabs") === true;
+    const tabOption = (key, title, on) => h_flex().gap(12).items_center()
+      .child(div().flex_1().child(title))
+      .child(this.toggle(t, key, on, cx => { setShared(key, !on); cx.notify(); }).accessibility_label(title));
+    const hosts = [...new Set([null,...machines().map(machine=>machine.name ?? null)])];
+    return v_flex().gap(SPACE.card)
+      .child(this.title(t,"Spaces"))
+      .child(this.stylePicker(t))
+      .child(div().pt(12).font_medium().child("Session tabs"))
+      .child(tabOption("refined.showSessionTabs", "Show session tabs", visible))
+      .when(visible, el => el.child(tabOption("refined.syncSessionTabs", "Sync order with Spaces", sync)))
+      .child(this.note(t, !visible ? "Click the session title to switch tabs." + (sync ? " Order sync is paused." : "")
+        : sync ? "Drag tabs or sessions to reorder them within a directory. Shells and split tabs keep their positions."
+        : "Tabs and sessions in Spaces can be reordered independently."))
+      .child(div().pt(12).font_medium().child("Host icons"))
+      .child(this.note(t,"The same symbol identifies the host in Spaces and the directory picker. Icons follow the theme."))
+      .children(hosts.map(host => {
+        const key = host ?? "local";
+        const label = hostLabel(host);
+
+        const selected = resolveHostMark(hostMarks,host);
+        return h_flex().gap(12).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(label))
+          .child(this.dropdown(t, 'bc-host-mark-' + key, `Space icon for ${label}`, HOST_MARK_CHOICES, selected,
+            (value, cx) => {
+              const next = {...(shared(HOST_MARKS) ?? {})};
+              next[key] = value;
+              setShared(HOST_MARKS, next);
+              cx.notify();
+            }, value => this.hostIcon(t, value, host)));
+      }))
+      .child(div().pt(12).font_medium().child("Keyboard shortcuts"))
+      .children([["Find session","⌘P"],["Recent sessions","⌘E"],
+        ["Previous / next tab","⌘[  /  ⌘]"],["Previous / next Space","⇧⌘[  /  ⇧⌘]"],
+        ["Expand session","⌥⌘Z"],["Right sidebar","⇧⌘B"]]
+        .map(([label,key])=>h_flex().items_center()
+          .child(div().flex_1().child(label)).child(this.note(t,key))));
   }
 
-  // Changes one setting in a mod's mod.json, the way Herdr's Settings changes its own file:
-  // only if nobody changed it meanwhile, else read again and redo.
-  change(name, edits, cx) {
-    cx.spawn(async (cx) => {
-      let failed = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const mod = this.mods.find((m) => m.name === name);
-        if (!mod || mod.error) break;
-        try {
-          let text = mod.raw;
-          for (const [key, value] of edits) text = editManifest(text, mod.fields.find((f) => f.key === key) ?? { key }, value);
-          await writeTextFile(mod.path, text, mod.raw);
-          // The copy follows at once, so a reset never reads as a loss.
-          mod.raw = text;
-          mod.manifest = JSON.parse(text);
-          mod.fields = fieldsOf(mod.schema, mod.manifest.settings);
-          await this.keep(mod);
-          failed = null;
-          break;
-        } catch (e) {
-          failed = e?.message ?? String(e);
-          await this.load();
-        }
-      }
-      if (failed) this.notes[`${name}:*`] = `Couldn't save: ${failed}`;
-      else delete this.notes[`${name}:*`];
-      await this.load();
-      cx.notify();
-    });
+  note(t,text) {
+    return div().text_size(TYPE.control).text_color(t.muted).whitespace_normal().child(text);
   }
 
-  // Back to what the mod ships with: its described default, or nothing.
-  reset(mod, field, cx) {
-    delete this.notes[`${mod.name}:${field.key}`];
-    this.change(mod.name, [[field.key, field.default]], cx);
+  title(t,text) {
+    return div().text_size(TYPE.title).font_semibold().text_color(t.foreground).child(text);
   }
 
-  // Puts back the lost values still ticked; the rest stay as they are now, and the copy
-  // forgets them once the write updates it.
-  restore(mod, cx) {
-    const picked = Object.entries(mod.lost).filter(([key]) => !this.unticked.has(`${mod.name}:${key}`));
-    for (const key of Object.keys(mod.lost)) this.unticked.delete(`${mod.name}:${key}`);
-    if (picked.length) this.change(mod.name, picked, cx);
-    else this.forget(mod, cx);
+  experimental(t) {
+    const on = shared("refined.branchHints") === true;
+    return v_flex().gap(12).child(this.title(t,"Experimental"))
+      .child(h_flex().items_center().gap(16)
+        .child(v_flex().flex_1().gap(4).child("Branch names in session lists")
+          .child(this.note(t,"Append the branch, when available, in Find session, Recent and Archive.")))
+        .child(this.toggle(t,"branch-hints",on,cx=>{setShared("refined.branchHints",!on);cx.notify();})
+          .accessibility_label("Show branch names")));
   }
 
-  // The values aren't wanted back: the copy starts again from the file.
-  forget(mod, cx) {
-    cx.spawn(async (cx) => {
-      mod.kept = null;
-      mod.lost = {};
-      await this.keep(mod);
-      await this.load();
-      cx.notify();
-    });
+  notificationsPage(t) {
+    const preference = shared(ATTENTION_PREFS) ?? {};
+    const row = (key, title, detail, on) => h_flex().gap(16).py(12).items_center().border_b(1).border_color(t.border)
+      .child(v_flex().flex_1().min_w(0).gap(3)
+        .child(div().text_size(TYPE.body).text_color(t.foreground).child(title))
+        .child(div().text_size(12.5).text_color(t.muted).child(detail)))
+      .child(this.toggle(t, 'bc-notification-' + key, on, cx => {
+        setShared(ATTENTION_PREFS, {...(shared(ATTENTION_PREFS) ?? {}), [key]: !on});
+        cx.notify();
+      }).accessibility_label(title));
+    return v_flex()
+      .child(div().text_size(TYPE.title).font_semibold().text_color(t.foreground).child('Notifications'))
+      .child(row('managed', 'Notifications from managed agents',
+        'Show unread and input indicators and notify when a managed agent needs you or finishes. Override this for a session in its context menu.',
+        preference.managed === true))
+      .when(settings()?.sounds?.enabled === false, el=>el.child(row('sounds', 'Notification sounds', 'Play sounds for sessions with notifications enabled.',
+        preference.sounds ?? (this.defaultSounds !== false))))
+      .when(settings()?.sounds?.enabled !== false, el => el.child(div().pt(12).text_size(12.5).text_color(t.muted)
+        .child('Herdr plays all alert sounds. Turn off sounds in Herdr → Alerts to enable per-session sound controls.')));
   }
 
   close() {
@@ -238,10 +219,6 @@ export default class BetterConfig extends View {
   }
 
   // Pieces, as Herdr's Settings draws them -------------------------------
-
-  heading(t, text) {
-    return div().pt(18).pb(2).text_size(12).font_semibold().text_color(t.dim).child(text.toUpperCase());
-  }
 
   button(t, id, label, onClick) {
     return div()
@@ -264,7 +241,9 @@ export default class BetterConfig extends View {
   toggle(t, id, on, onClick) {
     return div()
       .id(id)
-      .w(36)
+      .tab_index(0).focus(s=>s.border_1().border_color(t.accent)).on_key_down((e,cx)=>{
+        if(!e.is_held && ["space","enter"].includes(e.key)){cx.stop_propagation();onClick(cx);}
+      }).w(36)
       .h(20)
       .rounded(10)
       .p(2)
@@ -276,511 +255,137 @@ export default class BetterConfig extends View {
       .child(div().w(16).h(16).rounded(8).bg(on ? t.accent_foreground : t.muted));
   }
 
-  segments(t, id, choices, now, onPick) {
-    return h_flex()
-      .p(2)
-      .gap(2)
-      .rounded(8)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.background)
-      .children(
-        Object.entries(choices).map(([value, label]) =>
-          div()
-            .id(`${id}-${value}`)
-            .px(12)
-            .py(4)
-            .rounded(6)
-            .text_size(13)
-            .cursor_pointer()
-            .when(now === value, (el) => el.bg(t.raised).text_color(t.foreground).border_1().border_color(t.border))
-            .when(now !== value, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
-            .on_click((_e, cx) => onPick(value, cx))
-            .child(label),
-        ),
-      );
+  hostIcon(t, value, host) {
+    const path = hostMarkIcon(value, host);
+    const slot = h_flex().size(16).flex_none().items_center().justify_center().text_color(t.muted);
+    if (path) return slot.child(svg(path).size(16).flex_none());
+    return slot;
   }
 
-  // A dropdown for a choice with too many options for buttons. Arrows, Enter and Esc work in it.
-  dropdown(t, id, label, choices, now, onPick) {
-    const entries = Object.entries(choices);
-    const open = this.openMenu === id;
-    const setOpen = (value, cx) => {
-      this.openMenu = value ? id : null;
-      this.menuIndex = Math.max(0, entries.findIndex(([v]) => v === now));
-      // Opened by a click, the keyboard would stay on the trigger.
-      if (value) this.menuFocus.focus();
-      else this.handle.focus();
+  // Keep the list in its own viewport. A popup over the scrollable settings body
+  // used to send wheel gestures to the page underneath.
+  dropdown(t, id, label, choices, now, onPick, optionIcon) {
+    const key = id.slice("bc-host-mark-".length);
+    const focus = this.triggerFocus.get(key);
+    const show = cx => {
+      const entries = Object.entries(choices);
+      this.menuIndex = Math.max(0, entries.findIndex(([value]) => value === now));
+      this.openMenu = {id, label, entries, now, onPick, optionIcon, focus};
+      this.menuScroll.scroll_to_item(this.menuIndex);
+      this.menuFocus.focus();
       cx.notify();
     };
-    const pick = (value, cx) => {
-      setOpen(false, cx);
-      if (value !== now) onPick(value, cx);
-    };
-    const trigger = h_flex()
-      .id(`${id}-trigger`)
-      .h(28)
-      .min_w(140)
-      .px(10)
-      .gap(6)
-      .items_center()
-      .rounded(7)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.raised)
-      .text_size(13)
-      .text_color(t.foreground)
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => setOpen(!open, cx))
-      .child(div().flex_1().truncate().child(choices[now] ?? String(now ?? "")))
-      .child(svg(I("chevron-down")).size(12).text_color(t.dim));
-    const menu = v_flex()
-      .id(`${id}-menu`)
-      .w(200)
-      .max_h(300)
-      .p(5)
-      .gap(1)
-      .rounded(7)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.popover)
-      .track_focus(this.menuFocus)
-      .on_key_down((e, cx) => {
-        const k = e.key;
-        if (k === "escape") setOpen(false, cx);
-        else if (k === "up" || k === "down") {
-          this.menuIndex = (this.menuIndex + (k === "down" ? 1 : entries.length - 1)) % entries.length;
-          cx.notify();
-        } else if (k === "enter" || k === "space") pick(entries[this.menuIndex][0], cx);
-        else return;
-        cx.stop_propagation();
+    return h_flex().id(id+"-trigger").h(28).w(176).px(10).gap(6).items_center()
+      .when(Boolean(focus), el=>el.track_focus(focus).tab_index(0))
+      .accessibility_label(label).rounded(7).border_1().border_color(t.border)
+      .bg(t.raised).text_size(13).text_color(t.foreground).cursor_pointer()
+      .hover(s=>s.bg(t.hover)).focus(s=>s.border_color(t.accent))
+      .on_click((_e,cx)=>show(cx))
+      .on_key_down((e,cx)=>{
+        if (!e.is_held && ["enter","space","down"].includes(e.key)) {cx.stop_propagation();show(cx);}
       })
-      .children(
-        entries.map(([value, label], i) =>
-          h_flex()
-            .id(`${id}-option-${value}`)
-            .h(30)
-            .px(8)
-            .gap(8)
-            .items_center()
-            .rounded(6)
-            .text_size(13)
-            .text_color(t.foreground)
-            .cursor_pointer()
-            .role("list_box_option")
-            .aria_selected(value === now)
-            .when(i === this.menuIndex, (el) => el.aria_active_descendant().bg(t.selected))
-            .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => pick(value, cx))
-            .child(div().flex_1().truncate().child(label))
-            .when(value === now, (el) => el.child(svg(I("check")).size(12).text_color(t.accent))),
-        ),
-      );
-    // Base owns the open state and moving the keyboard onto the list; the list moves its highlight.
-    return Select.new(id)
-      .accessibility_label(label)
-      .open(open)
-      .when(open, (el) => el.track_focus(this.triggerFocus))
-      .content_focus_handle(this.menuFocus)
-      .on_open_change((value, cx) => setOpen(value, cx))
-      .child(Popup.new(`${id}-popup`, trigger).anchor("top_right").when(open, (el) => el.content(menu)));
+      .child(optionIcon(now))
+      .child(div().flex_1().truncate().child(choices[now] ?? now))
+      .child(div().text_color(t.muted).child("›"));
   }
 
-  // − value +
-  stepper(t, id, value, step, onStep) {
-    const b = (k, label, by) =>
-      div()
-        .id(`${id}-${k}`)
-        .w(28)
-        .h(28)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(15)
-        .text_color(t.muted)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => onStep(by, cx))
-        .child(label);
-    return h_flex()
-      .items_center()
-      .rounded(7)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.raised)
-      .overflow_hidden()
-      .child(b("minus", "−", -step))
-      .child(div().min_w(54).px(6).text_size(13).text_color(t.foreground).flex().justify_center().child(String(value)))
-      .child(b("plus", "+", step));
+  closeIconList(cx) {
+    const focus = this.openMenu?.focus;
+    this.openMenu = null;
+    (focus ?? this.handle).focus();
+    cx.notify();
   }
 
-  // Text boxes for the settings typed in. Herdr allows making them only outside render,
-  // so they're made here, after each load.
-  makeInputs() {
-    for (const mod of this.mods) {
-      if (!mod.manifest) continue;
-      for (const field of mod.fields)
-        if (this.usesBox(field, getPath(mod.manifest.settings, field.key))) this.makeInput(mod.name, field);
-    }
-  }
-
-  usesBox(field, value) {
-    const shown = value === undefined ? field.default : value;
-    if (field.type === "boolean") return false;
-    if (field.type === "choice" && field.choices) return false;
-    return !(field.type === "number" && typeof shown === "number");
-  }
-
-  makeInput(name, field) {
-    const id = `${name}:${field.key}`;
-    if (this.inputs[id]) return;
-    const value = getPath(this.mods.find((m) => m.name === name)?.manifest?.settings, field.key);
-    const state = InputState.new({ placeholder: field.default === undefined ? "" : showValue(field.default) });
-    state.set_value(showValue(value));
-    const box = (this.inputs[id] = { state, focused: false, shown: showValue(value) });
-    // Saves on Enter or when the box loses focus.
-    const commit = (cx) => {
-      const now = this.mods.find((m) => m.name === name);
-      const f = now?.manifest && now.fields.find((x) => x.key === field.key);
-      if (!f) return;
-      const typed = state.value();
-      if (typed === showValue(getPath(now.manifest.settings, f.key))) return;
-      const parsed = parseInput(f, typed);
-      if (parsed.error) this.notes[id] = parsed.error;
-      else {
-        delete this.notes[id];
-        this.change(name, [[f.key, parsed.value]], cx);
-      }
-      cx.notify();
+  iconList(t) {
+    const {id,label,entries,now,onPick,optionIcon} = this.openMenu;
+    const pick = (value,cx) => {
+      this.closeIconList(cx);
+      if (value !== now) onPick(value,cx);
     };
-    state.on("focus", (_e, cx) => {
-      box.focused = true;
-      cx.notify();
-    });
-    state.on("blur", (_e, cx) => {
-      box.focused = false;
-      commit(cx);
-    });
-    state.on("submit", (_e, cx) => commit(cx));
-  }
-
-  textBox(t, mod, field, value) {
-    const id = `${mod.name}:${field.key}`;
-    const box = this.inputs[id];
-    if (!box) return div().text_size(13).text_color(t.dim).child(showValue(value));
-    // Follow the file while the person isn't typing in it.
-    if (!box.focused && box.shown !== showValue(value)) {
-      box.state.set_value(showValue(value));
-      box.shown = showValue(value);
-      delete this.notes[id];
-    }
-    return div()
-      .w(field.type === "text" || field.type === "list" ? 240 : 120)
-      .h(28)
-      .px(8)
-      .flex()
-      .items_center()
-      .rounded(7)
-      .border_1()
-      .border_color(this.notes[id] ? t.ansi1 : box.focused ? t.accent : t.border)
-      .bg(t.background)
-      .text_size(13)
-      .child(Input.new(box.state).h(26).w_full().text_color(t.foreground));
-  }
-
-  control(t, mod, field, value) {
-    const id = `bc-${mod.name}-${field.key}`;
-    const set = (v, cx) => this.change(mod.name, [[field.key, v]], cx);
-    const shown = value === undefined ? field.default : value;
-    if (field.type === "boolean") return this.toggle(t, id, shown === true, (cx) => set(!(shown === true), cx));
-    if (field.type === "choice" && field.choices)
-      return Object.keys(field.choices).length <= 4
-        ? this.segments(t, id, field.choices, shown, (v, cx) => set(v, cx))
-        : this.dropdown(t, id, field.title, field.choices, shown, (v, cx) => set(v, cx));
-    if (field.type === "number" && typeof shown === "number") {
-      const clamp = (v) => Math.min(field.max ?? Infinity, Math.max(field.min ?? -Infinity, v));
-      return h_flex()
-        .gap(6)
-        .items_center()
-        .child(this.stepper(t, id, shown, field.step, (by, cx) => set(clamp(shown + by), cx)))
-        .when(Boolean(field.unit), (el) => el.child(div().text_size(12.5).text_color(t.dim).child(field.unit)));
-    }
-    return this.textBox(t, mod, field, value);
-  }
-
-  // One setting: what it is on the left, the control on the right, any problem under it.
-  row(t, mod, field) {
-    const value = getPath(mod.manifest.settings, field.key);
-    const problem = this.notes[`${mod.name}:${field.key}`] ?? problemWith(field, value);
-    const changed = isChanged(field, value);
-    const about = field.description;
-    return h_flex()
-      .w_full()
-      .gap(16)
-      .py(12)
-      .items_center()
-      .border_b(1)
-      .border_color(t.border)
-      .child(
-        v_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(3)
-          .child(
-            h_flex()
-              .gap(8)
-              .items_center()
-              .child(div().text_size(14).text_color(t.foreground).child(field.title))
-              .when(changed, (el) => el.child(div().w(6).h(6).rounded(3).bg(t.accent))),
-          )
-          .when(Boolean(about), (el) =>
-            el.child(div().text_size(12.5).line_height("18px").text_color(t.dim).child(about)),
-          )
-          .child(div().text_size(11.5).text_color(t.dim).font_family("JetBrains Mono").child(field.key))
-          .when(Boolean(problem), (el) => el.child(div().text_size(12.5).text_color(t.ansi1).child(problem))),
-      )
-      .when(changed, (el) =>
-        el.child(
-          div()
-            .id(`bc-reset-${mod.name}-${field.key}`)
-            .flex_none()
-            .px(6)
-            .py(3)
-            .rounded(5)
-            .text_size(12)
-            .text_color(t.dim)
-            .cursor_pointer()
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip(`Back to ${showValue(field.default) || "the default"}`)
-            .on_click((_e, cx) => this.reset(mod, field, cx))
-            .child("Reset"),
-        ),
-      )
-      .child(div().flex_none().child(this.control(t, mod, field, value)));
-  }
-
-  // When an update put the shipped values back over the person's own.
-  // What an update (or anything else) put back over the person's values: each one, yours then now.
-  lostBanner(t, mod) {
-    const keys = Object.keys(mod.lost);
-    const updated = mod.kept?.version && mod.manifest?.version && mod.kept.version !== mod.manifest.version;
-    const ticked = keys.filter((key) => !this.unticked.has(`${mod.name}:${key}`)).length;
-    const restoreLabel =
-      ticked === keys.length ? "Restore mine" : ticked === 0 ? "Keep the new values" : `Restore ${ticked}, keep ${keys.length - ticked}`;
-    const which = keys.length === 1 ? "one of your settings" : `${keys.length} of your settings`;
-    const shown = (value, field) =>
-      value === undefined || showValue(value) === "" ? "empty" : (field?.choices?.[value] ?? showValue(value));
-    return v_flex()
-      .mt(14)
-      .p(12)
-      .gap(10)
-      .rounded(8)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.raised)
-      .child(
-        div()
-          .text_size(13)
-          .text_color(t.foreground)
-          .child(
-            updated
-              ? `Updating ${this.titleOf(mod)} from ${mod.kept.version} to ${mod.manifest.version} reset ${which}:`
-              : `Something outside Better Config put back ${which}:`,
-          ),
-      )
-      .child(
-        v_flex()
-          .gap(4)
-          .children(
-            keys.map((key) => {
-              const field = mod.fields.find((f) => f.key === key);
-              const now = getPath(mod.manifest?.settings, key) ?? field?.default;
-              const id = `${mod.name}:${key}`;
-              const on = !this.unticked.has(id);
-              return Checkbox.new(`bc-pick-${id}`)
-                .checked(on)
-                .on_change((checked, cx) => {
-                  if (checked) this.unticked.delete(id);
-                  else this.unticked.add(id);
-                  cx.notify();
-                })
-                .accessibility_label(`Restore ${field?.title ?? key}`)
-                .flex()
-                .gap(8)
-                .items_center()
-                .cursor_pointer()
-                .text_size(12.5)
-                .child(
-                  div()
-                    .size(15)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(4)
-                    .border_1()
-                    .border_color(on ? t.accent : t.border)
-                    .bg(on ? t.accent : t.background)
-                    .when(on, (el) => el.child(svg(I("check")).size(11).text_color(t.accent_foreground))),
-                )
-                .child(div().w(150).flex_none().truncate().text_color(t.muted).child(field?.title ?? key))
-                .child(div().font_family("JetBrains Mono").text_color(t.foreground).child(shown(mod.lost[key], field)))
-                .child(div().text_color(t.dim).child("→"))
-                .child(div().font_family("JetBrains Mono").text_color(t.dim).child(`${shown(now, field)}${getPath(mod.manifest?.settings, key) === undefined ? " (default)" : ""}`));
-            }),
-          ),
-      )
-      .child(
-        h_flex().child(this.button(t, `bc-restore-${mod.name}`, restoreLabel, (cx) => this.restore(mod, cx))),
-      );
-  }
-
-  page(t, mod) {
-    if (!mod)
-      return v_flex()
-        .gap(6)
-        .child(div().text_size(18).font_semibold().text_color(t.foreground).child("No mod settings"))
-        .child(
-          div()
-            .text_size(13)
-            .text_color(t.dim)
-            .child("None of your installed mods has a settings block in its mod.json yet."),
-        );
-    const fields = mod.manifest ? mod.fields : [];
-    const changed = fields.filter((f) => isChanged(f, getPath(mod.manifest.settings, f.key)));
-    // Grouped by the first part of the key; one-part keys go first, with no heading.
-    const groups = [];
-    for (const field of fields) {
-      const name = field.key.includes(".") ? field.key.split(".")[0] : "";
-      let group = groups.find((g) => g.name === name);
-      if (!group) groups.push((group = { name, fields: [] }));
-      group.fields.push(field);
-    }
-    groups.sort((a, b) => (a.name === "" ? -1 : b.name === "" ? 1 : 0));
-    const saveNote = this.notes[`${mod.name}:*`];
-    return v_flex()
-      .child(
-        h_flex()
-          .h(30)
-          .gap(10)
-          .items_center()
-          .child(div().text_size(18).font_semibold().text_color(t.foreground).child(this.titleOf(mod)))
-          .when(Boolean(mod.manifest?.version), (el) =>
-            el.child(div().text_size(12.5).text_color(t.dim).child(mod.manifest.version)),
-          )
-          .child(div().flex_1())
-          .when(changed.length > 0, (el) =>
-            el.child(
-              this.button(t, `bc-reset-all-${mod.name}`, "Reset all", (cx) =>
-                this.change(mod.name, changed.map((f) => [f.key, f.default]), cx),
-              ),
-            ),
-          ),
-      )
-      .child(
-        div()
-          .pt(4)
-          .text_size(12.5)
-          .text_color(t.dim)
-          .child(`Saved to mods/${mod.name}/mod.json, which the mod reloads at once.`),
-      )
-      .when(Boolean(mod.error), (el) => el.child(div().pt(14).text_size(13).text_color(t.ansi1).child(mod.error)))
-      .when(Boolean(saveNote), (el) => el.child(div().pt(14).text_size(13).text_color(t.ansi1).child(saveNote)))
-      .when(Object.keys(mod.lost).length > 0, (el) => el.child(this.lostBanner(t, mod)))
-      .children(
-        groups.map((g) =>
-          v_flex()
-            .when(Boolean(g.name), (el) => el.child(this.heading(t, g.name.replaceAll("_", " "))))
-            .when(!g.name, (el) => el.pt(10))
-            .children(g.fields.map((f) => this.row(t, mod, f))),
-        ),
-      );
+    return v_flex().id("host-icons-page").flex_1().min_w(0).h_full().p(18).gap(12)
+      .track_focus(this.menuFocus)
+      .on_key_down((e,cx)=>{
+        const k=e.key;
+        if (k==="escape") {cx.stop_propagation();this.closeIconList(cx);return;}
+        if (k==="enter" || k==="space") {
+          cx.stop_propagation();
+          if (!e.is_held) pick(entries[this.menuIndex][0],cx);
+          return;
+        }
+        const last=entries.length-1;
+        if (k==="home") this.menuIndex=0;
+        else if (k==="end") this.menuIndex=last;
+        else if (["up","down","pageup","pagedown"].includes(k)) {
+          const delta=({up:-1,down:1,pageup:-10,pagedown:10})[k];
+          this.menuIndex=Math.max(0,Math.min(last,this.menuIndex+delta));
+        } else return;
+        cx.stop_propagation();
+        this.menuScroll.scroll_to_item(this.menuIndex);
+        cx.notify();
+      })
+      .child(h_flex().items_center().gap(12).flex_none()
+        .child(this.button(t,"icons-back","‹  Back",cx=>this.closeIconList(cx)))
+        .child(this.title(t,label)))
+      .child(v_flex().relative().flex_1().min_h(0)
+        .child(v_flex().id(id+"-list").flex_1().min_h(0).pr(14)
+          .overflow_y_scroll().track_scroll(this.menuScroll)
+          .children(entries.map(([value,name],i)=>
+            h_flex().id(id+"-"+value).h(34).flex_none().px(10).gap(10).items_center()
+              .rounded(7).cursor_pointer().role("list_box_option").aria_selected(value===now)
+              .when(i===this.menuIndex,el=>el.aria_active_descendant().bg(t.selected))
+              .hover(s=>s.bg(t.hover)).on_click((_e,cx)=>pick(value,cx))
+              .child(optionIcon(value)).child(div().flex_1().child(name))
+              .when(value===now,el=>el.child(svg(I("check")).size(14).text_color(t.accent))))))
+        .child(Scrollbar.vertical(id+"-list").mode("always").absolute().inset_0()));
   }
 
   nav(t) {
-    return v_flex()
-      .flex_none()
-      .w(190)
-      .h_full()
-      .p(10)
-      .gap(2)
-      .border_r(1)
-      .border_color(t.border)
-      .child(div().px(10).pt(6).pb(12).text_size(16).font_semibold().text_color(t.foreground).child("Layout settings"))
-      .child(this.button(t, "bc-layout-updates", "Updates", (cx) => {
-        this.section = UPDATE_SECTION;
-        cx.notify();
-      }))
-      .child(
-        div()
-          .id("bc-nav")
-          .flex_1()
-          .min_h(0)
-          .overflow_y_scroll()
-          .child(
-            v_flex()
-              .gap(2)
-              .children(
-                this.mods.map((mod) => {
-                  const on = mod.name === this.section;
-                  const attention = mod.error || Object.keys(mod.lost).length > 0;
-                  return h_flex()
-                    .id(`bc-s-${mod.name}`)
-                    .gap(10)
-                    .px(10)
-                    .py(7)
-                    .items_center()
-                    .rounded(7)
-                    .cursor_pointer()
-                    .bg(on ? t.raised : "#00000000")
-                    .hover((s) => s.bg(t.raised))
-                    .on_click((_e, cx) => {
-                      this.section = mod.name;
-                      this.handle.focus();
-                      cx.notify();
-                    })
-                    .child(
-                      div()
-                        .flex_1()
-                        .min_w(0)
-                        .truncate()
-                        .text_size(13.5)
-                        .text_color(on ? t.foreground : t.muted)
-                        .child(this.titleOf(mod)),
-                    )
-                    .when(Boolean(attention), (el) => el.child(div().w(7).h(7).rounded(4).bg(t.ansi1)));
-                }),
-              ),
-          ),
-      )
-      .child(this.button(t, "bc-agent-settings", "Agents", () => {
-        this.close();
-        run("mod.open", { name: "agent-settings-refined" });
-      }))
-      .child(this.button(t, "bc-herdr", "Herdr settings", () => {
-        this.close();
-        run("app.settings");
-      }));
+    const item = (id,label,action) => {
+      const selected=this.section===id;
+      const click = cx=>{
+        if(action){this.close();action();return;}
+        this.section=id;this.openMenu=null;this.handle.focus();cx.notify();
+      };
+      return controlState(h_flex().id("settings-"+id).h(HEIGHT.header).px(10).items_center()
+        .rounded(RADIUS.control).cursor_pointer().text_color(selected?t.foreground:t.muted)
+        .aria_selected(selected).accessibility_label(label).tab_index(0).focus(s=>s.bg(t.selected))
+        .on_click((_e,cx)=>click(cx)).on_key_down((e,cx)=>{
+          if (!e.is_held && ["enter","space"].includes(e.key)) {cx.stop_propagation();click(cx);}
+        }).child(div().flex_1().child(label))
+        .when(Boolean(action),el=>el.child(div().text_color(t.dim).child("›"))),t,{selected});
+    };
+    const heading=label=>div().px(10).pt(16).pb(5).text_size(TYPE.meta).font_semibold().text_color(t.muted).child(label);
+    return v_flex().w(202).h_full().flex_none().p(12).gap(2).bg(t.chrome).when(!workspaceStyle().classic,el=>el.rounded(workspaceStyle().glass?16:11))
+      .child(div().px(10).pt(6).child(this.title(t,"Settings")))
+      .child(heading("Herdr"))
+      .children([["look","Appearance"],["machines","Machines"],["alerts","Alerts"],["keyboard","Keyboard"],
+        ["updates","App updates"],["privacy","Privacy"]].map(([section,label])=>item(section,label,()=>run("app.settings",{section}))))
+      .child(heading("Layout"))
+      .child(item(SIDEBAR_SECTION,"Spaces"))
+      .child(item("agents","Agents",()=>run("mod.open",{name:"agent-settings-refined"})))
+      .child(item(NOTIFICATIONS_SECTION,"Notifications"))
+      .child(item("experimental","Experimental"))
+      .child(item(UPDATE_SECTION,"Layout updates"));
   }
 
   render(cx) {
     const t = theme();
-    const mod = this.mods.find((m) => m.name === this.section);
+
     return h_flex()
-      .id("better-config")
+      .id("settings-root").text_size(TYPE.body).text_color(t.foreground)
       .track_focus(this.handle)
       .size_full()
       .min_h(0)
       .items_start()
       .bg(t.popover)
       .on_key_down((e, cx) => {
-        if (e.key !== "escape") return;
+        if (e.key !== "escape" || this.openMenu) return;
         cx.stop_propagation();
         this.close();
       })
+      .when(!workspaceStyle().classic, el=>el.p(10))
       .child(this.nav(t))
-      .child(
+      .child(this.openMenu ? this.iconList(t) :
         div()
           .relative()
           .flex_1()
@@ -788,7 +393,7 @@ export default class BetterConfig extends View {
           .h_full()
           .child(
             div()
-              .id("bc-body")
+              .id("bc-body").when(workspaceStyle().islands,el=>el.ml(8).rounded(11).bg(t.background))
               .size_full()
               .overflow_y_scroll()
               .child(
@@ -796,10 +401,12 @@ export default class BetterConfig extends View {
                   .px(28)
                   .py(22)
                   .child(this.section === UPDATE_SECTION ? this.updatePage(t)
-                    : this.loaded ? this.page(t, mod) : div().text_size(13).text_color(t.dim).child("Loading…")),
+                    : this.section === NOTIFICATIONS_SECTION ? this.notificationsPage(t)
+                    : this.section === SIDEBAR_SECTION ? this.sidebarPage(t)
+                    : this.experimental(t)),
               ),
           )
-          .child(Scrollbar.vertical("bc-body").mode("always").absolute().inset_0()),
+          .child(Scrollbar.vertical("bc-body").mode("scrolling").absolute().inset_0()),
       );
   }
 }

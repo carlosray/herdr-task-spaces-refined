@@ -1,23 +1,56 @@
 // Shared Space/agent/model controls. Automations imports this exact component.
 import { div } from 'gpui-kit';
 import { v_flex, h_flex, InputState, Popover, ScrollHandle } from 'gpui-base';
-import { spaces, panes, machines, shared, knownAgents, theme, appHome, readTextFile, exec, checking } from 'herdr';
+import { spaces, panes, focused, machines, shared, knownAgents, theme, appHome, readTextFile, exec, checking } from 'herdr';
 import { button, dialogIcon, dialogInput, loadingSpinner, trackInputFocus } from './ui.js';
 import { TYPE, HEIGHT, RADIUS, SPACE, ICON_SIZE, controlState } from './ui-kit.js';
 import { enabledAgents, launchArgv, normalizeModels, selectInitialSpace, supportsModel, validModel } from './model.js';
 
 export { button };
 
-function spaceFolder(space, hosts, allPanes) {
+function registeredFolder(space, hosts) {
   const prefix=space.machine?`${space.machine}/`:'';
   const id=prefix&&space.id.startsWith(prefix)?space.id.slice(prefix.length):space.id;
   const state=hosts?.[space.machine||'local'];
-  const claim=Object.values(state?.checkouts??{}).find(row=>row.space===id);
+  const claim=Object.values(state?.checkouts??{}).find(row=>row.space===id&&!row.placement_space);
   const main=Object.values(state?.tasks??{}).find(task=>task.main_space?.space===id)?.main_space;
-  const registered=claim?.folder||state?.tasks?.[id]?.folder||main?.folder;
+  return claim?.folder||state?.tasks?.[id]?.folder||main?.folder;
+}
+
+function spaceFolder(space, hosts, allPanes) {
+  const registered=registeredFolder(space,hosts);
   if(registered)return registered;
   const tabs=new Set((space.tabs??[]).map(tab=>tab.id));
   return allPanes.find(pane=>tabs.has(pane.tab)&&pane.cwd)?.cwd||space.folder;
+}
+
+function focusedCheckout(space) {
+  if(!space?.active)return null;
+  const tab=space.tabs?.find(t=>t.active);
+  if(!tab)return null;
+  const state=shared('task-spaces.hosts')?.[space.machine||'local'];
+  const prefix=space.machine?`${space.machine}/`:'';
+  const id=prefix&&space.id.startsWith(prefix)?space.id.slice(prefix.length):space.id;
+  const leases=Object.values(state?.flat_leases??{}).filter(r=>r.space===id&&r.pool_lease?.id&&r.folder);
+  if(!state)return null;
+  const focus=focused();
+  if(focus&&(focus.space!==space.id||focus.tab!==tab.id))return null;
+  const selected=panes().filter(p=>p.tab===tab.id&&(focus?.pane?p.pane===focus.pane:p.focused));
+  if(selected.length!==1)return null;
+  const cwd=focus?.cwd??selected[0].cwd;
+  if(!cwd?.startsWith('/')||cwd.split('/').includes('..'))return null;
+  const contains=r=>cwd===r.folder||cwd.startsWith(r.folder+'/');
+  // A deeper observed Git root wins, even if it is not assigned to this task.
+  const retained=Object.values(state.checkouts??{}).filter(r=>r.placement_space===id&&r.folder);
+  const observed=Object.values(state.observed??{}).filter(r=>r.space===id&&r.folder);
+  const roots=[...leases,...retained,...observed];
+  const folder=roots.filter(contains).map(r=>r.folder).sort((a,b)=>b.length-a.length)[0];
+  const matches=leases.filter(r=>r.folder===folder);
+  if(matches.length)return matches.length===1?matches[0]:null;
+  if(!folder||leases.some(contains))return null;
+  const placed=retained.filter(r=>r.folder===folder);
+  if(placed.length)return placed.length===1?placed[0]:null;
+  return observed.find(r=>r.folder===folder&&(r.main===true||r.repo===null))??null;
 }
 
 export class Selection {
@@ -32,6 +65,18 @@ export class Selection {
       this.spaceId = given.strictSpace || given.space === '__choose_space__'
         ? (given.space === '__choose_space__' ? '' : given.space ?? '')
         : selectInitialSpace(spaces(), given.space);
+    }
+    this.pinned = !this.newDestination && (given.strictSpace || given.fixedSpace) && given.space && given.folder !== undefined
+      ? {space:given.space,folder:given.folder,task:given.task,machine:given.machine,leaseId:given.leaseId,
+        directoryDestination:given.directoryDestination===true} : null;
+    if(!this.pinned&&!this.newDestination&&this.allowTerminal&&given.folder===undefined) {
+      const lease=focusedCheckout(spaces().find(s=>s.id===this.spaceId));
+      if(lease)this.pinned={space:this.spaceId,folder:lease.folder,task:lease.task,leaseId:lease.pool_lease?.id};
+    }
+    if(this.pinned) {
+      const target=this.destination();
+      const checkout=target&&this.managedCheckout(target);
+      if(checkout?.leaseId||checkout?.retained)this.pinned.checkout=checkout;
     }
     this.agentId = given.agent ?? '';
     this.model = given.model ?? '';
@@ -61,11 +106,20 @@ export class Selection {
     if(this.newDestination)return this.newDestination;
     const space=spaces().find(s=>s.id===this.spaceId);
     if(!space)return;
-    const folder=spaceFolder(space,shared('task-spaces.hosts'),panes());
+    const pinned=this.pinned?.space===space.id?this.pinned:null;
+    const folder=pinned?pinned.folder:spaceFolder(space,shared('task-spaces.hosts'),panes());
     return folder===space.folder?space:{...space,folder};
   }
 
   destinationError(target = this.destination()) {
+    if (target && this.pinned && this.pinned.space===target.id) {
+      if(typeof target.folder!=='string'||!target.folder.startsWith('/')||target.folder.includes('\0')||target.folder.split('/').includes('..'))
+        return 'Choose an absolute checkout directory.';
+      if(this.pinned.machine!==undefined&&(this.pinned.machine??null)!==(target.machine??null))
+        return 'The checkout and Space belong to different hosts.';
+    }
+    const problem=target&&this.managedCheckout(target)?.error;
+    if(problem)return problem;
     if (this.newDestination) {
       if (target.machine !== null && (typeof target.machine !== 'string' || !target.machine))
         return 'Choose a host for the new Space.';
@@ -73,6 +127,99 @@ export class Selection {
         return 'Choose an absolute directory for the new Space.';
     }
     return this.unavailable(target);
+  }
+
+  checkoutConflict(target) {
+    if(!target?.id||this.freshCheckout||!target.folder?.startsWith('/'))return null;
+    const prefix=target.machine?target.machine+'/':'';
+    const id=prefix&&target.id.startsWith(prefix)?target.id.slice(prefix.length):target.id;
+    const state=shared('task-spaces.hosts')?.[target.machine||'local'];
+    const contains=row=>row.folder&&(target.folder===row.folder||target.folder.startsWith(row.folder+'/'));
+    const rows=[...Object.values(state?.flat_leases??{}),...Object.values(state?.checkouts??{})]
+      .filter(contains).sort((a,b)=>b.folder.length-a.folder.length);
+    const claim=rows[0],localSpace=claim?.placement_space??claim?.space;
+    if(!localSpace||localSpace===id||rows[1]?.folder===claim.folder||!claim.task||
+       !claim.repo?.startsWith('/'))return null;
+    const owner=spaces().find(s=>s.id===prefix+localSpace&&(s.machine??null)===(target.machine??null));
+    const tasks=state.tasks??{};
+    const task=tasks[id]??Object.values(tasks).find(t=>t.main_space?.phase==='ready'&&t.main_space.space===id) ??
+      tasks[Object.values(state.checkouts??{}).find(row=>row.space===id&&!row.placement_space)?.task];
+    const canOpen=Boolean(owner&&!this.unavailable(owner)&&
+      (claim.flat?claim.pool_lease?.id:claim.gitdir?.startsWith('/')));
+    return {claim,owner,ownerName:owner?.name??tasks[claim.task]?.name??localSpace,task,
+      canOpen,canAllocate:Boolean(task?.id&&claim.pool_lease?.id)};
+  }
+
+  chooseCheckoutConflict(conflict, action, cx) {
+    const target=this.destination();
+    if(!target)return false;
+    const row=conflict.claim;
+    if(action==='allocate'&&conflict.canAllocate) {
+      this.freshCheckout={allocate:true,task:conflict.task.id,repo:row.repo};
+    } else if(action==='owner'&&conflict.canOpen) {
+      this.spaceId=conflict.owner.id;
+      const checkout=row.flat?{task:row.task,space:row.space,folder:row.folder,leaseId:row.pool_lease.id,
+        cwd:target.folder===row.folder?undefined:target.folder}:null;
+      this.pinned={space:this.spaceId,folder:target.folder,task:row.task,
+        ...(checkout?{checkout}:{redirected:true})};
+    } else return false;
+    if(!checking())this.loadAgents(cx);
+    this.changed(cx);
+    return true;
+  }
+
+  managedCheckout(target) {
+    const pinned=this.pinned?.space===target.id?this.pinned:null;
+    if(!target.id||typeof target.folder!=='string'||(!pinned&&!this.allowTerminal))return null;
+    if(this.freshCheckout)return this.freshCheckout;
+    if(pinned?.checkout)return pinned.checkout;
+    if(this.checkoutConflict(target))return {error:'This managed checkout belongs to another Space.'};
+    const native=spaces().find(s=>s.id===target.id);
+    const hosts=shared('task-spaces.hosts');
+    const prefix=target.machine?`${target.machine}/`:'';
+    const local=id=>prefix&&id?.startsWith(prefix)?id.slice(prefix.length):id;
+    const space=local(target.id),folder=target.folder;
+    const state=hosts?.[target.machine||'local'];
+    const contains=r=>r.folder&&(folder===r.folder||folder.startsWith(r.folder+'/'));
+    const rows=Object.values(state?.flat_leases??{}).filter(contains).sort((a,b)=>b.folder.length-a.folder.length);
+    const receipt=rows[0];
+    if(receipt&&rows[1]?.folder===receipt.folder)return {error:'The managed checkout ownership is ambiguous.'};
+    if(receipt&&receipt.space!==space)return {error:'This managed checkout belongs to another Space.'};
+    if(receipt&&(!receipt.pool_lease?.id||!receipt.task))return {error:'The managed checkout receipt is incomplete.'};
+    if(pinned?.leaseId&&!receipt&&pinned.directoryDestination)
+      return {error:'The managed checkout receipt is unavailable.'};
+    const root=receipt?.folder??folder;
+    if(!receipt&&!pinned?.leaseId) {
+      const claims=Object.values(state?.checkouts??{}).filter(contains);
+      const legacy=claims.length===1?claims[0]:null;
+      if(pinned?.redirected||(pinned?.directoryDestination&&legacy&&!legacy.placement_space)) {
+        if(!legacy||(pinned.task&&legacy.task!==pinned.task)||(legacy.placement_space??legacy.space)!==space||
+           ![legacy.folder,legacy.repo,legacy.gitdir].every(path=>path?.startsWith('/')))
+          return {error:'The worktree owner changed. Choose the destination again.'};
+        return {retained:{folder:legacy.folder,repo:legacy.repo,gitdir:legacy.gitdir,task:legacy.task,space}};
+      }
+      const placed=claims.filter(r=>r.placement_space);
+      if(placed.length>1)return {error:'The retained checkout placement is ambiguous.'};
+      if(placed.length===1) {
+        const claim=placed[0],owner=state.tasks?.[claim.task];
+        const alias=owner?.main===false?owner.main_space:null;
+        const ownerSpace=owner?.main===false?(alias?.phase==='ready'?alias.space:null):claim.task;
+        if(!owner||claim.pool_lease||claim.placement_space!==space||ownerSpace!==space||
+            native?.folder!==(alias?.folder??owner.folder))
+          return {error:'The retained checkout placement is not usable in this Space.'};
+        const {folder,repo,gitdir}=claim;
+        if(![folder,repo,gitdir].every(path=>typeof path==='string'&&path.startsWith('/')&&!path.includes('\0')))
+          return {error:'The saved retained checkout Git identity is incomplete.'};
+        return {retained:{folder,repo,gitdir}};
+      }
+      const observed=!claims.length&&Object.values(state?.observed??{}).some(row=>row.space===space&&row.folder===folder&&
+        (row.main===true||row.repo===null));
+      if(!pinned||pinned.directoryDestination||observed||
+        (native&&folder===(registeredFolder(native,hosts)??native.folder)))return null;
+    }
+    // Legacy checkout groups without a visible receipt stay on the guarded path too.
+    return {task:local(pinned?.task??receipt?.task??space),space,folder:root,
+      cwd:folder===root?undefined:folder,leaseId:pinned?.leaseId??receipt?.pool_lease?.id};
   }
 
   unavailable(space, allMachines) {
@@ -106,6 +253,7 @@ export class Selection {
     const before = spaces().find(s => s.id === this.spaceId);
     const after = spaces().find(s => s.id === id);
     this.spaceId = id;
+    this.freshCheckout = null;
     this.open = null;
     if ((before?.machine ?? null) !== (after?.machine ?? null)) {
       this.model = ''; this.custom.set_value(''); this.customModel = false;

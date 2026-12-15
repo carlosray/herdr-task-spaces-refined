@@ -69,6 +69,8 @@ type Automation struct {
 	Workspace Workspace `yaml:"workspace,omitempty"`
 	// WorkspaceID is required for existing mode. Each run gets a fresh tab at Repo.
 	WorkspaceID string `yaml:"workspace_id,omitempty"`
+	// WorkspaceName lets hc find or recreate a closed destination on its host.
+	WorkspaceName string `yaml:"workspace_name,omitempty"`
 	// Agent kind as understood by `herdr agent start --kind`; defaults to claude.
 	Agent string `yaml:"agent,omitempty"`
 	// Template is an hc template (~/.config/herdr-core/templates/<name>.md):
@@ -198,6 +200,9 @@ func (a *Automation) validate(backend Backend) error {
 	}
 	if a.Workspace != WorkspaceExisting && a.WorkspaceID != "" {
 		return fmt.Errorf("%s: workspace_id requires existing mode", a.Name)
+	}
+	if a.WorkspaceName != "" && (backend != BackendHC || a.Workspace != WorkspaceExisting) {
+		return fmt.Errorf("%s: workspace_name requires hc and an existing Space", a.Name)
 	}
 	if a.CloseWorkspace != "" && a.CloseWorkspace != CloseNever && a.CloseWorkspace != CloseOnSuccess {
 		return fmt.Errorf("%s: close_workspace must be never or on-success, got %q", a.Name, a.CloseWorkspace)
